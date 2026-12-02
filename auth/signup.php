@@ -57,7 +57,8 @@ if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 255) {
     http_response_code(400);
     echo json_encode([
         "success" => false,
-        "message" => "Please enter a valid email address"
+        "status" => "error",
+        "message" => "Invalid email format"
     ]);
     exit;
 }
@@ -66,12 +67,26 @@ if (strlen($password) < 8) {
     http_response_code(400);
     echo json_encode([
         "success" => false,
+        "status" => "error",
         "message" => "Password must be at least 8 characters"
     ]);
     exit;
 }
 
 try {
+    // Reject duplicate email cleanly before starting transaction
+    $stmtCheck = $conn->prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1");
+    $stmtCheck->execute([":email" => $email]);
+    if ($stmtCheck->fetch()) {
+        http_response_code(409);
+        echo json_encode([
+            "success" => false,
+            "status" => "error",
+            "message" => "An account with this email already exists"
+        ]);
+        exit;
+    }
+
     $conn->beginTransaction();
 
     $hashedPassword = password_hash($password, PASSWORD_DEFAULT);
