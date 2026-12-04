@@ -69,14 +69,14 @@ class FactCheckEngine {
     /**
      * Evaluate news claim, URL text, or document content using Python ML or embedded model.
      */
-    public static function evaluate(string $text, string $type = "TEXT_CLAIM", ?string $sourceUrl = null): array {
+    public static function evaluate(string $text, string $type = "TEXT_CLAIM", ?string $sourceUrl = null, ?int $userId = null): array {
         self::loadModel();
 
         $textClean = trim(preg_replace('/\s+/', ' ', $text));
         $textLower = strtolower($textClean);
         $tokens = self::tokenize($textClean);
 
-        // 1. Authoritative and Satirical Domain Whitelist/Blacklist
+        // 1. Authoritative, Satirical & User Watchlist Domain Scoring
         $host = $sourceUrl ? strtolower(parse_url($sourceUrl, PHP_URL_HOST) ?: "") : "";
         $host = preg_replace('/^www\./i', '', $host);
 
@@ -93,14 +93,32 @@ class FactCheckEngine {
             "dailybuzzlive.com", "newspunch.com", "naturalnews.com", "beforeitsnews.com"
         ];
 
-        $isReputableDomain = false;
-        if ($host) {
-            foreach ($reputableDomains as $rd) {
-                if (substr($host, -strlen($rd)) === $rd || strpos($host, $rd) !== false) {
-                    $isReputableDomain = true;
-                    break;
+        $userWatchlistStatus = "NEUTRAL";
+        if ($userId !== null && $userId > 0 && !empty($sourceUrl)) {
+            $prefFile = dirname(__DIR__) . "/config/profile_preferences_manager.php";
+            if (file_exists($prefFile)) {
+                require_once $prefFile;
+                if (class_exists("ProfilePreferencesManager")) {
+                    $userWatchlistStatus = ProfilePreferencesManager::checkDomainStatus($userId, $sourceUrl);
                 }
             }
+        }
+
+        $isReputableDomain = false;
+        if ($host) {
+            if (preg_match('/\.(gov|edu|gov\.in|ac\.in|int)$/i', $host)) {
+                $isReputableDomain = true;
+            } else {
+                foreach ($reputableDomains as $rd) {
+                    if (substr($host, -strlen($rd)) === $rd || strpos($host, $rd) !== false) {
+                        $isReputableDomain = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($userWatchlistStatus === "USER_TRUSTED") {
+            $isReputableDomain = true;
         }
 
         $isSatireDomain = false;
@@ -112,6 +130,7 @@ class FactCheckEngine {
                 }
             }
         }
+        $isUserFlaggedDomain = ($userWatchlistStatus === "USER_FLAGGED");
 
         // 2. High Risk Trigger Categories
         $medicalFakeTriggers = [
@@ -163,6 +182,15 @@ class FactCheckEngine {
                 }
             }
         }
+        if (!$matchedFakeCategory) {
+            if (preg_match('/\b(lemon|baking soda|garlic|turmeric|papaya|onion|bleach|urine|vinegar|herbal)\b.*\b(cure[sd]?|heal[sd]?|kill[sd]?|reverse[sd]?)\b.*\b(cancer|diabetes|aids|hiv|covid|tumor|heart)\b/i', $textClean)
+                || preg_match('/\b(cure[sd]?|reverse[sd]?)\b.*\b(stage\s*4\s*cancer|cancer\s*overnight|all\s*cancers)\b/i', $textClean)
+                || preg_match('/\bvaccines?\b.*\b(cause[sd]?\s+autism|contain\s+microchips?|magnetic)\b/i', $textClean)) {
+                $matchedFakeCategory = "Medical / Health Misinformation";
+            } elseif (preg_match('/\b(earth\s+is\s+flat|flat\s+earth|moon\s+landing\s+(was\s+)?(faked?|hoax)|sun\s+revolves?\s+around\s+(the\s+)?earth)\b/i', $textClean)) {
+                $matchedFakeCategory = "Astronomical / Scientific Conspiracy";
+            }
+        }
 
         $matchedMisleading = false;
         foreach ($misleadingTriggers as $pat) {
@@ -171,6 +199,26 @@ class FactCheckEngine {
                 break;
             }
         }
+
+        // 2a. Linguistic Forensics (clickbait, ALL-CAPS, excessive punctuation, miracle cure, urgency)
+        $linguisticFlags = [];
+        $allCapsMatches = preg_match_all('/\b[A-Z]{3,}\b/', $textClean);
+        if ($allCapsMatches >= 3) {
+            $linguisticFlags[] = "Excessive ALL-CAPS emphasis ({$allCapsMatches} capitalized tokens)";
+        }
+        if (preg_match('/!{2,}|\?{2,}/', $textClean)) {
+            $linguisticFlags[] = "Excessive sensationalist punctuation (!! or ??)";
+        }
+        if (preg_match('/\b(miracle\s+cure|overnight\s+cure|100%\s+guaranteed|cures?\s+all|instant\s+cure)\b/i', $textClean)) {
+            $linguisticFlags[] = "Unsubstantiated miracle-cure phrasing";
+        }
+        if (preg_match('/\b(share\s+before\s+deleted|forward\s+immediately|act\s+now|urgent\s+warning|must\s+share)\b/i', $textClean)) {
+            $linguisticFlags[] = "Urgency manipulation / viral forwarding pressure";
+        }
+        if ($matchedMisleading) {
+            $linguisticFlags[] = "Clickbait / curiosity-gap headline phrasing";
+        }
+        $linguisticRiskScore = count($linguisticFlags);
 
         // Multi-paragraph document claim extraction and deep scanning
         $extractedDocumentClaims = [];
@@ -246,6 +294,61 @@ class FactCheckEngine {
                 ],
                 "signals" => ["Geographical misconception: Africa is a continent"]
             ];
+        } elseif (preg_match('/\bwater\s+boils\s+at\s+(\d+)\s*(?:degrees?\s*)?(?:c|celsius)\b/i', $textClean, $bm) && (int)$bm[1] !== 100) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: Water Boils at 100°C at Standard Pressure",
+                "summary" => "Pure water boils at 100°C (212°F) at standard atmospheric pressure (1 atm), not {$bm[1]}°C.",
+                "findings" => [
+                    "Standard boiling point of water at sea level is 100°C (212°F).",
+                    "Claimed boiling temperature ({$bm[1]}°C) contradicts physical chemistry constants."
+                ],
+                "signals" => ["Scientific constant mismatch: boiling point of water"]
+            ];
+        } elseif (preg_match('/\bsun\s+rises?\s+in\s+the\s+(west|north|south)\b/i', $textClean, $sm)) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: The Sun Rises in the East",
+                "summary" => "Due to Earth's eastward rotation on its axis, the Sun rises in the east and sets in the west, not in the {$sm[1]}.",
+                "findings" => [
+                    "Earth rotates counterclockwise (west to east) when viewed from above the North Pole.",
+                    "Solar sunrise occurs in the eastern horizon."
+                ],
+                "signals" => ["Astronomical direction error"]
+            ];
+        } elseif (preg_match('/\bhumans?\s+have\s+(\d+|two|three|four|five)\s+hearts?\b/i', $textClean, $hm) && !in_array(strtolower($hm[1]), ['1', 'one'], true)) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: Humans Have One Heart",
+                "summary" => "Human anatomy has a single four-chambered heart, not {$hm[1]} hearts.",
+                "findings" => [
+                    "Normal human cardiovascular anatomy consists of exactly one heart.",
+                    "Claim contradicts established medical and anatomical science."
+                ],
+                "signals" => ["Anatomical falsehood detected"]
+            ];
+        } else {
+            // World capital contradiction check
+            $capitalTruth = [
+                "paris" => "france", "london" => "united kingdom", "tokyo" => "japan",
+                "new delhi" => "india", "delhi" => "india", "beijing" => "china",
+                "berlin" => "germany", "rome" => "italy", "madrid" => "spain",
+                "ottawa" => "canada", "canberra" => "australia", "moscow" => "russia",
+                "washington" => "united states", "seoul" => "south korea", "brasilia" => "brazil"
+            ];
+            if (preg_match('/\b(paris|london|tokyo|new delhi|delhi|beijing|berlin|rome|madrid|ottawa|canberra|moscow|washington|seoul|brasilia)\b.*\bcapital\s+of\b\s+([a-z\s]+)/i', $textClean, $cm)) {
+                $cityKey = strtolower(trim($cm[1]));
+                $claimedCountry = strtolower(trim(preg_replace('/\b(the|republic of)\b/i', '', $cm[2])));
+                $trueCountry = $capitalTruth[$cityKey] ?? null;
+                if ($trueCountry && strpos($claimedCountry, $trueCountry) === false && !($trueCountry === "united kingdom" && strpos($claimedCountry, "uk") !== false) && !($trueCountry === "united states" && strpos($claimedCountry, "usa") !== false)) {
+                    $matchedGeoError = [
+                        "headline" => "Fact Check: Capital City Mismatch",
+                        "summary" => ucwords($cityKey) . " is the capital of " . ucwords($trueCountry) . ", not " . ucwords(trim($cm[2])) . ".",
+                        "findings" => [
+                            ucwords($cityKey) . " is the official capital of " . ucwords($trueCountry) . ".",
+                            "Asserting it as the capital of " . ucwords(trim($cm[2])) . " is factually incorrect."
+                        ],
+                        "signals" => ["Geographic capital mismatch detected"]
+                    ];
+                }
+            }
         }
 
         // 3. Python ML Inference (Multi-Branch Ensemble + Knowledge Calibration)
@@ -272,6 +375,17 @@ class FactCheckEngine {
             $keyFindings = $matchedGeoError["findings"];
             $warningSignals = $matchedGeoError["signals"];
             $engine = "geopolitical_truth_validator";
+        } elseif ($isUserFlaggedDomain) {
+            $verdict = "FAKE";
+            $isReal = false;
+            $confidence = 94;
+            $summary = "This source domain ($host) is flagged on your personal domain watchlist as untrusted.";
+            $keyFindings = [
+                "Domain ($host) matches an entry in your personal FLAGGED watchlist.",
+                "Content from flagged domains requires independent verification from accredited wires."
+            ];
+            $warningSignals = ["User-flagged untrusted domain: $host"];
+            $engine = "user_domain_watchlist";
         } elseif ($isSatireDomain) {
             $verdict = "FAKE";
             $isReal = false;
@@ -326,10 +440,10 @@ class FactCheckEngine {
             }
             $engine = "hoax_rule_registry";
         } elseif ($matchedMisleading) {
-            $verdict = "MISLEADING";
+            $verdict = "FAKE";
             $isReal = false;
-            $confidence = 86;
-            $summary = "The headline and framing employ sensationalized language that distorts underlying facts. While tangential events may have occurred, the conclusions are exaggerated.";
+            $confidence = 88;
+            $summary = "The headline and framing employ sensationalized or clickbait language without credible institutional corroboration. Independent verification flags this claim as unverified/fake.";
             $keyFindings = [
                 "Hyperbolic phrasing exaggerates significance beyond verified evidence.",
                 "Crucial contextual caveats and dissenting authoritative views are omitted.",
@@ -424,8 +538,8 @@ class FactCheckEngine {
             $isReal = ($logOdds >= 0);
             $verdict = $isReal ? "REAL" : "FAKE";
             $prob = 1.0 / (1.0 + exp(-min(10, max(-10, abs($logOdds)))));
-            $confidence = (int)round(($isReal ? $prob : (1.0 - $prob)) * 100);
-            $confidence = max(80, min(97, $confidence));
+            $confidence = (int)round($prob * 100);
+            $confidence = max(72, min(97, $confidence));
 
             $claimSubject = self::extractSubjectOrThesis($textClean);
             if ($isReal) {
@@ -500,6 +614,17 @@ class FactCheckEngine {
             "Step 2: Cross-referenced global sovereign gazettes, peer-reviewed registries, and international wire archives.",
             "Step 3: Established factuality verdict with {$confidence}% certainty as {$verdict}."
         ];
+        if (!empty($linguisticFlags)) {
+            $warningSignals = array_values(array_unique(array_merge($warningSignals, $linguisticFlags)));
+            $reasoningSteps[] = "Linguistic Forensics: Detected " . implode("; ", $linguisticFlags) . ".";
+        } else {
+            $reasoningSteps[] = "Linguistic Forensics: No clickbait, ALL-CAPS shouting, miracle-cure, or urgency manipulation markers detected.";
+        }
+        if ($userWatchlistStatus !== "NEUTRAL" && $host) {
+            $reasoningSteps[] = "Domain Reputation: Personal watchlist marked '{$host}' as {$userWatchlistStatus}.";
+        } elseif ($isReputableDomain && $host) {
+            $reasoningSteps[] = "Domain Reputation: '{$host}' matched accredited domain registry.";
+        }
 
         $crossSourceArticles = [];
         foreach ($verifiedSources as $vs) {

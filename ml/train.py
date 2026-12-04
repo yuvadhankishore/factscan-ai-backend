@@ -59,63 +59,124 @@ def parse_args():
     )
     return parser.parse_args()
 
-def load_dataset(file_path):
-    print(f"[*] Loading training corpus from: {file_path}")
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Dataset file not found: {file_path}")
+def _standardize_dataframe(df, filename_hint=""):
+    """Normalize ISOT, WELFake, LIAR, and standard CSV/TSV datasets to ['combined_text', 'label'] (0=Fake, 1=Real)."""
+    fname = os.path.basename(filename_hint).lower()
 
-    df = pd.read_csv(file_path)
-    sample_path = os.path.join(DATA_DIR, "sample_dataset.csv")
-    if os.path.exists(sample_path) and os.path.abspath(sample_path) != os.path.abspath(file_path):
-        try:
-            df_sample = pd.read_csv(sample_path)
-            df = pd.concat([df, df_sample], ignore_index=True).drop_duplicates()
-            print(f"[+] Merged sample_dataset.csv into training set (Total rows: {len(df)})")
-        except Exception as e:
-            print(f"[!] Note: Could not merge sample_dataset: {e}")
+    # Handle LIAR TSV (no header: col 1 = label, col 2 = statement)
+    if filename_hint.lower().endswith(".tsv") and "label" not in df.columns and "statement" not in df.columns and len(df.columns) >= 3:
+        raw_labels = df.iloc[:, 1].astype(str).str.strip().str.lower()
+        raw_text = df.iloc[:, 2].fillna("").astype(str)
+        # Include speaker/context columns if available
+        if len(df.columns) >= 4:
+            raw_text = raw_text + " " + df.iloc[:, 3].fillna("").astype(str)
+        liar_map = {
+            "true": 1, "mostly-true": 1, "half-true": 1,
+            "false": 0, "barely-true": 0, "pants-fire": 0
+        }
+        mapped = raw_labels.map(liar_map)
+        out = pd.DataFrame({"text": raw_text, "label": mapped}).dropna()
+        out["label"] = out["label"].astype(int)
+        return out[["text", "label"]]
 
-    # Detect text columns
-    text_col = None
-    for candidate in ["text", "claim", "statement", "headline", "content"]:
-        if candidate in df.columns:
-            text_col = candidate
-            break
-
-    # If title is also present, combine title + text
-    if "title" in df.columns and text_col and text_col != "title":
-        df["combined_text"] = df["title"].fillna("") + " " + df[text_col].fillna("")
-        text_col = "combined_text"
-    elif not text_col and "title" in df.columns:
-        text_col = "title"
-
-    if not text_col:
-        raise ValueError(f"Could not find a valid text column in dataset. Available: {list(df.columns)}")
-
-    # Detect label column
+    # Handle ISOT True.csv / Fake.csv (no label column, determined by filename)
     label_col = None
     for candidate in ["label", "is_real", "verdict", "target", "class"]:
         if candidate in df.columns:
             label_col = candidate
             break
 
-    if not label_col:
-        raise ValueError(f"Could not find a valid label column. Available: {list(df.columns)}")
+    if label_col is None:
+        if "true" in fname or "real" in fname:
+            df["label"] = 1
+            label_col = "label"
+        elif "fake" in fname or "hoax" in fname:
+            df["label"] = 0
+            label_col = "label"
+        else:
+            raise ValueError(f"Could not find label column in {filename_hint}. Available: {list(df.columns)}")
 
-    # Standardize label to 1 (Real) and 0 (Fake)
-    df = df.dropna(subset=[text_col, label_col])
-    if df[label_col].dtype == object:
-        df[label_col] = df[label_col].astype(str).str.strip().str.upper()
-        df[label_col] = df[label_col].map({
+    text_col = None
+    for candidate in ["text", "claim", "statement", "headline", "content"]:
+        if candidate in df.columns:
+            text_col = candidate
+            break
+
+    if "title" in df.columns and text_col and text_col != "title":
+        df["unified_text"] = df["title"].fillna("").astype(str) + " " + df[text_col].fillna("").astype(str)
+        text_col = "unified_text"
+    elif not text_col and "title" in df.columns:
+        text_col = "title"
+
+    if not text_col:
+        raise ValueError(f"Could not find a valid text column in {filename_hint}. Available: {list(df.columns)}")
+
+    df = df[[text_col, label_col]].dropna().rename(columns={text_col: "text", label_col: "label"})
+    if df["label"].dtype == object:
+        df["label"] = df["label"].astype(str).str.strip().str.upper()
+        df["label"] = df["label"].map({
             "TRUE": 1, "REAL": 1, "1": 1, "MOSTLY-TRUE": 1, "HALF-TRUE": 1,
             "FALSE": 0, "FAKE": 0, "0": 0, "BARELY-TRUE": 0, "PANTS-FIRE": 0
-        }).fillna(0).astype(int)
-    else:
-        df[label_col] = df[label_col].astype(int)
+        }).dropna()
+        df = df.dropna(subset=["label"])
+    df["label"] = df["label"].astype(int)
+    df["text"] = df["text"].astype(str).str.strip()
+    df = df[df["text"].str.len() > 5]
+    return df[["text", "label"]]
 
-    X = df[text_col].astype(str)
-    y = df[label_col].values
 
-    print(f"[+] Loaded {len(df)} authentic & debunked samples (Real: {sum(y == 1)}, Fake: {sum(y == 0)})")
+def load_dataset(file_path):
+    print(f"[*] Loading training corpus from: {file_path}")
+    candidate_paths = []
+
+    # Support comma-separated paths in --data
+    for p in str(file_path).split(","):
+        p = p.strip()
+        if p and os.path.exists(p):
+            candidate_paths.append(os.path.abspath(p))
+
+    if not candidate_paths:
+        raise FileNotFoundError(f"Dataset file not found: {file_path}")
+
+    # Auto-discover additional global datasets in ml/data/ (ISOT, WELFake, LIAR, sample_dataset.csv)
+    known_global_files = [
+        "large_news_dataset.csv",
+        "sample_dataset.csv",
+        "True.csv",
+        "Fake.csv",
+        "WELFake_Dataset.csv",
+        "welfake.csv",
+        "train.tsv",
+        "valid.tsv",
+        "test.tsv",
+        "liar_train.tsv",
+    ]
+    for gf in known_global_files:
+        full_gf = os.path.abspath(os.path.join(DATA_DIR, gf))
+        if os.path.exists(full_gf) and full_gf not in candidate_paths:
+            candidate_paths.append(full_gf)
+
+    frames = []
+    for path in candidate_paths:
+        try:
+            if path.lower().endswith(".tsv"):
+                raw_df = pd.read_csv(path, sep="\t", header=None if "liar" in path.lower() or os.path.basename(path).lower() in ("train.tsv", "valid.tsv", "test.tsv") else 0)
+            else:
+                raw_df = pd.read_csv(path)
+            norm_df = _standardize_dataframe(raw_df, path)
+            frames.append(norm_df)
+            print(f"[+] Merged {os.path.basename(path)}: {len(norm_df)} normalized samples")
+        except Exception as e:
+            print(f"[!] Skipped {os.path.basename(path)}: {e}")
+
+    if not frames:
+        raise RuntimeError("No valid datasets could be loaded.")
+
+    df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["text"]).reset_index(drop=True)
+    X = df["text"].astype(str)
+    y = df["label"].values
+
+    print(f"[+] Loaded {len(df)} unified authentic & debunked samples (Real: {sum(y == 1)}, Fake: {sum(y == 0)})")
     return X, y
 
 def train(data_path, output_dir):

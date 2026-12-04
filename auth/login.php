@@ -41,6 +41,18 @@ if ($email === "" || $password === "") {
     exit;
 }
 
+$blockedDomains = ["example.com", "example.org", "example.net", "test.com", "invalid.com", "sample.com"];
+$emailDomain = strtolower(substr(strrchr($email, "@") ?: "", 1));
+if (!filter_var($email, FILTER_VALIDATE_EMAIL) || in_array($emailDomain, $blockedDomains, true)) {
+    http_response_code(400);
+    echo json_encode([
+        "success" => false,
+        "status" => "error",
+        "message" => "Invalid email format. Please use a real email address (e.g. @gmail.com)"
+    ]);
+    exit;
+}
+
 try {
     $stmt = $conn->prepare(
         "SELECT 

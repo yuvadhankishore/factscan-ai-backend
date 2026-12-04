@@ -4,8 +4,8 @@
 
 class PythonAiBridge {
     const MICROSERVICE_URL = "http://127.0.0.1:5000/predict";
-    const MICROSERVICE_TIMEOUT = 5; // seconds to allow live multi-source inference
-    const MAX_RETRIES = 2;
+    const MICROSERVICE_TIMEOUT = 3;
+    const MAX_RETRIES = 1;
 
     /**
      * Predict claim authenticity using Python ML
@@ -45,7 +45,7 @@ class PythonAiBridge {
         curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(["text" => $text]));
         curl_setopt($ch, CURLOPT_TIMEOUT, self::MICROSERVICE_TIMEOUT);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 1);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, 150);
 
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -66,12 +66,19 @@ class PythonAiBridge {
             return null;
         }
 
-        // Detect python executable (prefer local venv if available)
-        $venvPython = realpath(__DIR__ . "/../ml/venv/Scripts/python.exe");
-        if ($venvPython && file_exists($venvPython)) {
-            $pythonCmd = "\"$venvPython\"";
-        } else {
-            $pythonCmd = "python";
+        // Detect python executable (prefer project .venv or ml/venv if available)
+        $venvCandidates = [
+            realpath(__DIR__ . "/../.venv/Scripts/python.exe"),
+            realpath(__DIR__ . "/../ml/venv/Scripts/python.exe"),
+            realpath(__DIR__ . "/../.venv/bin/python"),
+            realpath(__DIR__ . "/../ml/venv/bin/python"),
+        ];
+        $pythonCmd = "python";
+        foreach ($venvCandidates as $cand) {
+            if ($cand && file_exists($cand)) {
+                $pythonCmd = "\"$cand\"";
+                break;
+            }
         }
         
         $descriptorspec = [
