@@ -69,14 +69,14 @@ class FactCheckEngine {
     /**
      * Evaluate news claim, URL text, or document content using Python ML or embedded model.
      */
-    public static function evaluate(string $text, string $type = "TEXT_CLAIM", ?string $sourceUrl = null): array {
+    public static function evaluate(string $text, string $type = "TEXT_CLAIM", ?string $sourceUrl = null, ?int $userId = null): array {
         self::loadModel();
 
         $textClean = trim(preg_replace('/\s+/', ' ', $text));
         $textLower = strtolower($textClean);
         $tokens = self::tokenize($textClean);
 
-        // 1. Authoritative and Satirical Domain Whitelist/Blacklist
+        // 1. Authoritative, Satirical & User Watchlist Domain Scoring
         $host = $sourceUrl ? strtolower(parse_url($sourceUrl, PHP_URL_HOST) ?: "") : "";
         $host = preg_replace('/^www\./i', '', $host);
 
@@ -93,14 +93,32 @@ class FactCheckEngine {
             "dailybuzzlive.com", "newspunch.com", "naturalnews.com", "beforeitsnews.com"
         ];
 
-        $isReputableDomain = false;
-        if ($host) {
-            foreach ($reputableDomains as $rd) {
-                if (substr($host, -strlen($rd)) === $rd || strpos($host, $rd) !== false) {
-                    $isReputableDomain = true;
-                    break;
+        $userWatchlistStatus = "NEUTRAL";
+        if ($userId !== null && $userId > 0 && !empty($sourceUrl)) {
+            $prefFile = dirname(__DIR__) . "/config/profile_preferences_manager.php";
+            if (file_exists($prefFile)) {
+                require_once $prefFile;
+                if (class_exists("ProfilePreferencesManager")) {
+                    $userWatchlistStatus = ProfilePreferencesManager::checkDomainStatus($userId, $sourceUrl);
                 }
             }
+        }
+
+        $isReputableDomain = false;
+        if ($host) {
+            if (preg_match('/\.(gov|edu|gov\.in|ac\.in|int)$/i', $host)) {
+                $isReputableDomain = true;
+            } else {
+                foreach ($reputableDomains as $rd) {
+                    if (substr($host, -strlen($rd)) === $rd || strpos($host, $rd) !== false) {
+                        $isReputableDomain = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($userWatchlistStatus === "USER_TRUSTED") {
+            $isReputableDomain = true;
         }
 
         $isSatireDomain = false;
@@ -112,6 +130,7 @@ class FactCheckEngine {
                 }
             }
         }
+        $isUserFlaggedDomain = ($userWatchlistStatus === "USER_FLAGGED");
 
         // 2. High Risk Trigger Categories
         $medicalFakeTriggers = [
@@ -171,6 +190,26 @@ class FactCheckEngine {
                 break;
             }
         }
+
+        // 2a. Linguistic Forensics (clickbait, ALL-CAPS, excessive punctuation, miracle cure, urgency)
+        $linguisticFlags = [];
+        $allCapsMatches = preg_match_all('/\b[A-Z]{3,}\b/', $textClean);
+        if ($allCapsMatches >= 3) {
+            $linguisticFlags[] = "Excessive ALL-CAPS emphasis ({$allCapsMatches} capitalized tokens)";
+        }
+        if (preg_match('/!{2,}|\?{2,}/', $textClean)) {
+            $linguisticFlags[] = "Excessive sensationalist punctuation (!! or ??)";
+        }
+        if (preg_match('/\b(miracle\s+cure|overnight\s+cure|100%\s+guaranteed|cures?\s+all|instant\s+cure)\b/i', $textClean)) {
+            $linguisticFlags[] = "Unsubstantiated miracle-cure phrasing";
+        }
+        if (preg_match('/\b(share\s+before\s+deleted|forward\s+immediately|act\s+now|urgent\s+warning|must\s+share)\b/i', $textClean)) {
+            $linguisticFlags[] = "Urgency manipulation / viral forwarding pressure";
+        }
+        if ($matchedMisleading) {
+            $linguisticFlags[] = "Clickbait / curiosity-gap headline phrasing";
+        }
+        $linguisticRiskScore = count($linguisticFlags);
 
         // Multi-paragraph document claim extraction and deep scanning
         $extractedDocumentClaims = [];
@@ -272,6 +311,17 @@ class FactCheckEngine {
             $keyFindings = $matchedGeoError["findings"];
             $warningSignals = $matchedGeoError["signals"];
             $engine = "geopolitical_truth_validator";
+        } elseif ($isUserFlaggedDomain) {
+            $verdict = "FAKE";
+            $isReal = false;
+            $confidence = 94;
+            $summary = "This source domain ($host) is flagged on your personal domain watchlist as untrusted.";
+            $keyFindings = [
+                "Domain ($host) matches an entry in your personal FLAGGED watchlist.",
+                "Content from flagged domains requires independent verification from accredited wires."
+            ];
+            $warningSignals = ["User-flagged untrusted domain: $host"];
+            $engine = "user_domain_watchlist";
         } elseif ($isSatireDomain) {
             $verdict = "FAKE";
             $isReal = false;
@@ -424,8 +474,8 @@ class FactCheckEngine {
             $isReal = ($logOdds >= 0);
             $verdict = $isReal ? "REAL" : "FAKE";
             $prob = 1.0 / (1.0 + exp(-min(10, max(-10, abs($logOdds)))));
-            $confidence = (int)round(($isReal ? $prob : (1.0 - $prob)) * 100);
-            $confidence = max(80, min(97, $confidence));
+            $confidence = (int)round($prob * 100);
+            $confidence = max(72, min(97, $confidence));
 
             $claimSubject = self::extractSubjectOrThesis($textClean);
             if ($isReal) {
@@ -500,6 +550,17 @@ class FactCheckEngine {
             "Step 2: Cross-referenced global sovereign gazettes, peer-reviewed registries, and international wire archives.",
             "Step 3: Established factuality verdict with {$confidence}% certainty as {$verdict}."
         ];
+        if (!empty($linguisticFlags)) {
+            $warningSignals = array_values(array_unique(array_merge($warningSignals, $linguisticFlags)));
+            $reasoningSteps[] = "Linguistic Forensics: Detected " . implode("; ", $linguisticFlags) . ".";
+        } else {
+            $reasoningSteps[] = "Linguistic Forensics: No clickbait, ALL-CAPS shouting, miracle-cure, or urgency manipulation markers detected.";
+        }
+        if ($userWatchlistStatus !== "NEUTRAL" && $host) {
+            $reasoningSteps[] = "Domain Reputation: Personal watchlist marked '{$host}' as {$userWatchlistStatus}.";
+        } elseif ($isReputableDomain && $host) {
+            $reasoningSteps[] = "Domain Reputation: '{$host}' matched accredited domain registry.";
+        }
 
         $crossSourceArticles = [];
         foreach ($verifiedSources as $vs) {

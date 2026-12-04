@@ -101,4 +101,138 @@ class LiveNewsFetcher {
 
         return implode(' ', array_slice($filtered, 0, 6));
     }
+
+    /**
+     * Keyless live news cross-checking using Google News RSS + Jaccard keyword overlap.
+     * - Boosts REAL confidence when multiple accredited wires (Reuters, AP, BBC, WHO, PIB) corroborate.
+     * - Flags FAKE when fact-checking outlets (Snopes, AltNews, PolitiFact, BoomLive) report debunk terms.
+     */
+    public static function crossCheckClaimWithRss(string $claim, int $maxResults = 5): array {
+        $articles = self::fetchLiveWireNews($claim, $maxResults);
+        $claimTokens = self::tokenizeForJaccard($claim);
+
+        $accreditedWires = [
+            'reuters', 'associated press', 'ap news', 'ap', 'bbc', 'who',
+            'world health organization', 'pib', 'press information bureau',
+            'the hindu', 'ndtv', 'indian express', 'afp', 'bloomberg', 'npr'
+        ];
+        $factCheckers = [
+            'snopes', 'altnews', 'alt news', 'politifact', 'boomlive', 'boom',
+            'factcheck', 'fact check', 'vishvas news', 'logically facts', 'afp fact check'
+        ];
+        $debunkTerms = ['debunked', 'debunk', 'fake', 'false', 'hoax', 'misleading', 'fabricated', 'fact check:', 'no evidence'];
+
+        $matchedSources = [];
+        $accreditedMatches = 0;
+        $factCheckerDebunkMatches = 0;
+        $bestJaccard = 0.0;
+
+        foreach ($articles as $art) {
+            $title = (string)($art['title'] ?? '');
+            $publisher = (string)($art['publisher'] ?? '');
+            $titleLower = mb_strtolower($title);
+            $pubLower = mb_strtolower($publisher);
+
+            $headlineTokens = self::tokenizeForJaccard($title);
+            $jaccard = self::jaccardSimilarity($claimTokens, $headlineTokens);
+            if ($jaccard > $bestJaccard) {
+                $bestJaccard = $jaccard;
+            }
+
+            $isFactChecker = false;
+            foreach ($factCheckers as $fc) {
+                if (strpos($pubLower, $fc) !== false || strpos($titleLower, $fc) !== false) {
+                    $isFactChecker = true;
+                    break;
+                }
+            }
+
+            $hasDebunkTerm = false;
+            foreach ($debunkTerms as $dt) {
+                if (strpos($titleLower, $dt) !== false) {
+                    $hasDebunkTerm = true;
+                    break;
+                }
+            }
+
+            $isAccredited = false;
+            foreach ($accreditedWires as $aw) {
+                if (strpos($pubLower, $aw) !== false || strpos($titleLower, $aw) !== false) {
+                    $isAccredited = true;
+                    break;
+                }
+            }
+
+            if ($isFactChecker && $hasDebunkTerm && $jaccard >= 0.12) {
+                $factCheckerDebunkMatches++;
+                $matchedSources[] = $art + ['jaccard' => round($jaccard, 3), 'role' => 'FACT_CHECK_DEBUNK'];
+            } elseif ($jaccard >= 0.18 || ($isAccredited && $jaccard >= 0.12)) {
+                if ($isAccredited) {
+                    $accreditedMatches++;
+                }
+                $matchedSources[] = $art + ['jaccard' => round($jaccard, 3), 'role' => $isAccredited ? 'ACCREDITED_WIRE' : 'RSS_MATCH'];
+            }
+        }
+
+        // Fallback: include top live articles as contextual sources if none met threshold
+        if (empty($matchedSources) && !empty($articles)) {
+            foreach (array_slice($articles, 0, 3) as $art) {
+                $matchedSources[] = $art + ['jaccard' => 0.0, 'role' => 'CONTEXT_RSS'];
+            }
+        }
+
+        $overrideVerdict = null;
+        $confidenceDelta = 0;
+        $corroborationSummary = "Checked live Google News RSS (" . count($articles) . " headlines, max keyword overlap " . round($bestJaccard * 100) . "%).";
+
+        if ($factCheckerDebunkMatches > 0) {
+            $overrideVerdict = "FAKE";
+            $confidenceDelta = 12;
+            $corroborationSummary = "Live RSS cross-check found {$factCheckerDebunkMatches} fact-checking debunk report(s) matching this claim.";
+        } elseif ($accreditedMatches >= 2 || ($accreditedMatches >= 1 && $bestJaccard >= 0.30)) {
+            $overrideVerdict = "REAL";
+            $confidenceDelta = min(15, 6 + ($accreditedMatches * 4));
+            $corroborationSummary = "Live RSS cross-check corroborated by {$accreditedMatches} accredited wire source(s) (keyword overlap " . round($bestJaccard * 100) . "%).";
+        }
+
+        return [
+            "articlesChecked" => count($articles),
+            "accreditedMatches" => $accreditedMatches,
+            "factCheckerDebunkMatches" => $factCheckerDebunkMatches,
+            "bestJaccard" => round($bestJaccard, 3),
+            "overrideVerdict" => $overrideVerdict,
+            "confidenceDelta" => $confidenceDelta,
+            "corroborationSummary" => $corroborationSummary,
+            "matchedSources" => $matchedSources
+        ];
+    }
+
+    private static function tokenizeForJaccard(string $text): array {
+        $clean = preg_replace('/[^\p{L}\p{N}\s]/u', ' ', mb_strtolower($text));
+        $words = preg_split('/\s+/', trim($clean)) ?: [];
+        $stopWords = [
+            'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'in', 'that', 'this',
+            'to', 'from', 'with', 'by', 'for', 'of', 'as', 'are', 'was', 'were', 'be', 'been',
+            'has', 'have', 'had', 'it', 'its', 'new', 'says', 'said', 'over', 'after', 'into'
+        ];
+        $tokens = [];
+        foreach ($words as $w) {
+            if (mb_strlen($w) >= 3 && !in_array($w, $stopWords, true)) {
+                $tokens[$w] = true;
+            }
+        }
+        return array_keys($tokens);
+    }
+
+    private static function jaccardSimilarity(array $a, array $b): float {
+        if (empty($a) || empty($b)) {
+            return 0.0;
+        }
+        $inter = count(array_intersect($a, $b));
+        if ($inter === 0) {
+            return 0.0;
+        }
+        $union = count(array_unique(array_merge($a, $b)));
+        return $union > 0 ? ($inter / $union) : 0.0;
+    }
 }

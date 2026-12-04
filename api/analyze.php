@@ -128,30 +128,103 @@ if (!$forceRefresh && file_exists($cacheFile) && (time() - filemtime($cacheFile)
     }
 }
 
-// 4. Call Gemini REST API with Google Search Grounding
+// 4. Optional Cloud Grounding (Skipped cleanly in 100% Keyless Mode)
 $aiResult = null;
 if (!empty($geminiApiKey)) {
     $aiResult = callGeminiWithSearchGrounding($contentToVerify, $geminiApiKey, $extractedHeadline, $extractedPublisher);
 } else {
-    logDebug("WARNING: No GEMINI_API_KEY found in .env. Evaluating via fallback ensemble.");
+    logDebug("INFO: Running in 100% keyless mode (Local ML Ensemble + Live Google News RSS Grounding).");
 }
 
-// 5. If Gemini API was unavailable or errored out, use trained ensemble
+// 5. Keyless Verification Pipeline: Local ML Ensemble + Live RSS Cross-Checking + Optional Ollama
 if ($aiResult === null) {
     require_once __DIR__ . "/../ml/factcheck_engine.php";
-    $local = FactCheckEngine::evaluate($contentToVerify, $type);
+    require_once __DIR__ . "/../config/live_news_fetcher.php";
+
+    $reqUserId = (int)($_SERVER["HTTP_X_USER_ID"] ?? 0);
+    $sourceUrlArg = isset($targetUrl) && !empty($targetUrl) ? $targetUrl : null;
+    $local = FactCheckEngine::evaluate($contentToVerify, $type, $sourceUrlArg, $reqUserId > 0 ? $reqUserId : null);
+
     $verdict = $local["verdict"] ?? ($local["isReal"] ? "REAL" : "FAKE");
-    $confidence = (int)($local["confidence"] ?? 90);
-    $summary = $local["summary"] ?? "Verified using FactScan AI multi-source consensus.";
-    $why = $local["whyThisResult"] ?? "Evaluated against empirical knowledge archives.";
+    $confidence = (int)($local["confidence"] ?? 88);
+    $summary = $local["summary"] ?? "Verified using FactScan AI keyless local ML & RSS consensus.";
+    $why = $local["whyThisResult"] ?? "Evaluated against local ML ensemble and live news wires.";
     $steps = is_array($local["reasoningSteps"] ?? null) ? $local["reasoningSteps"] : [$why];
+    $engineUsed = $local["engine"] ?? "factscan_ai_engine";
+
+    // Keyless Live Google News RSS Cross-Checking (Jaccard keyword overlap)
+    $rssCheck = LiveNewsFetcher::crossCheckClaimWithRss($extractedHeadline ?: $contentToVerify, 5);
+    $hardRuleEngines = ["hoax_rule_registry", "satire_domain_registry", "geopolitical_truth_validator", "user_domain_watchlist"];
+
+    if ($rssCheck["overrideVerdict"] === "FAKE") {
+        $verdict = "FAKE";
+        $confidence = min(98, max($confidence, 86) + (int)$rssCheck["confidenceDelta"]);
+        array_unshift($steps, $rssCheck["corroborationSummary"]);
+    } elseif ($rssCheck["overrideVerdict"] === "REAL" && !in_array($engineUsed, $hardRuleEngines, true)) {
+        $verdict = "REAL";
+        $confidence = min(98, max(78, $confidence) + (int)$rssCheck["confidenceDelta"]);
+        array_unshift($steps, $rssCheck["corroborationSummary"]);
+        if ($rssCheck["accreditedMatches"] >= 1) {
+            $summary = "Live Google News RSS cross-checking corroborated this claim across " . $rssCheck["accreditedMatches"] . " accredited wire source(s). " . $summary;
+        }
+    } else {
+        $steps[] = $rssCheck["corroborationSummary"];
+    }
+
     $sources = [];
+    if (!empty($rssCheck["matchedSources"])) {
+        foreach ($rssCheck["matchedSources"] as $art) {
+            $sources[] = [
+                "title" => $art["title"] ?? "Live Wire Headline",
+                "url" => $art["url"] ?? "https://news.google.com",
+                "publisher" => $art["publisher"] ?? "Google News RSS",
+                "timestamp" => $art["publishedAt"] ?? "",
+                "isLive" => true
+            ];
+        }
+    }
     if (!empty($local["verifiedSources"]) && is_array($local["verifiedSources"])) {
         foreach ($local["verifiedSources"] as $vs) {
             $sources[] = [
                 "title" => is_array($vs) ? ($vs["title"] ?? "Accredited Wire") : (string)$vs,
                 "url" => is_array($vs) ? ($vs["url"] ?? "https://news.google.com") : "https://news.google.com"
             ];
+        }
+    }
+
+    // Optional local Ollama generative summary refinement (disabled unless OLLAMA_URL is uncommented in .env)
+    $ollamaUrl = trim((string)(getenv("OLLAMA_URL") ?: ""));
+    $ollamaModel = trim((string)(getenv("OLLAMA_MODEL") ?: "llama3.2:3b"));
+    if (empty($ollamaUrl) && file_exists($backendRoot . "/.env")) {
+        $envLines = @file($backendRoot . "/.env", FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        foreach ($envLines as $el) {
+            $el = trim($el);
+            if ($el === "" || strpos($el, "#") === 0) continue;
+            if (preg_match('/^OLLAMA_URL\s*=\s*(.+)$/i', $el, $m)) $ollamaUrl = trim($m[1], " \t\n\r\0\x0B\"'");
+            if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
+        }
+    }
+    if (!empty($ollamaUrl) && function_exists("curl_init")) {
+        $ch = curl_init($ollamaUrl);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 3,
+            CURLOPT_CONNECTTIMEOUT => 1,
+            CURLOPT_HTTPHEADER => ["Content-Type: application/json"],
+            CURLOPT_POSTFIELDS => json_encode([
+                "model" => $ollamaModel,
+                "prompt" => "In 2 concise sentences, explain why this claim is {$verdict} ({$confidence}% confidence): " . mb_substr($contentToVerify, 0, 300),
+                "stream" => false
+            ])
+        ]);
+        $ollamaResp = @curl_exec($ch);
+        @curl_close($ch);
+        if ($ollamaResp) {
+            $oJson = @json_decode($ollamaResp, true);
+            if (!empty($oJson["response"])) {
+                $summary = trim((string)$oJson["response"]);
+            }
         }
     }
 
@@ -162,9 +235,9 @@ if ($aiResult === null) {
         "reasoning" => $steps,
         "sources" => $sources,
         "headline" => !empty($extractedHeadline) ? $extractedHeadline : ($local["headline"] ?? "Verified Claim"),
-        "publisher" => $extractedPublisher ?: ($local["publisher"] ?? "FactScan AI Engine"),
+        "publisher" => $extractedPublisher ?: ($local["publisher"] ?? "FactScan AI Keyless Engine"),
         "isReal" => ($verdict === "REAL"),
-        "groundingUsed" => false
+        "groundingUsed" => !empty($rssCheck["matchedSources"])
     ];
 }
 
