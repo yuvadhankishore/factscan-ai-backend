@@ -335,57 +335,65 @@ PROMPT;
         logDebug("Injected " . count($liveArticles) . " live wire articles into Gemini prompt for real-time 2026 grounding.");
     }
 
-    // Stage 1: Try with google_search grounding tool (with fast short-circuit if quota is limited)
-    foreach ($modelsToTry as $model) {
-        $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . urlencode($apiKey);
+    // Stage 1: Try with google_search grounding tool (skip for 10m if quota cooldown is active)
+    $cooldownFile = dirname(__DIR__) . "/storage/cache/grounding_quota_cooldown.txt";
+    $skipGrounded = file_exists($cooldownFile) && (time() - (int)@file_get_contents($cooldownFile) < 600);
 
-        $payload = [
-            "contents" => [
-                [
-                    "role" => "user",
-                    "parts" => [
-                        ["text" => $systemPrompt . "\n\n" . $userMessage]
+    if (!$skipGrounded) {
+        foreach ($modelsToTry as $model) {
+            $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . urlencode($apiKey);
+
+            $payload = [
+                "contents" => [
+                    [
+                        "role" => "user",
+                        "parts" => [
+                            ["text" => $systemPrompt . "\n\n" . $userMessage]
+                        ]
                     ]
+                ],
+                "tools" => [
+                    [
+                        "google_search" => new stdClass()
+                    ]
+                ],
+                "generationConfig" => [
+                    "temperature" => 0.05,
+                    "topP" => 0.8,
+                    "maxOutputTokens" => 700
                 ]
-            ],
-            "tools" => [
-                [
-                    "google_search" => new stdClass()
-                ]
-            ],
-            "generationConfig" => [
-                "temperature" => 0.1,
-                "topP" => 0.8,
-                "maxOutputTokens" => 1200
-            ]
-        ];
+            ];
 
-        $ch = curl_init($endpoint);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 8);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            $ch = curl_init($endpoint);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_ENCODING, "");
+            curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 6);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
 
-        $rawResponse = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlErr = curl_error($ch);
-        curl_close($ch);
+            $rawResponse = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErr = curl_error($ch);
+            curl_close($ch);
 
-        logDebug("Gemini Call (grounded) [$model]: HTTP $httpCode | cURL Error: " . ($curlErr ?: "None"));
+            logDebug("Gemini Call (grounded) [$model]: HTTP $httpCode | cURL Error: " . ($curlErr ?: "None"));
 
-        if ($httpCode === 200 && !empty($rawResponse)) {
-            $parsed = parseGeminiSearchResponse($rawResponse);
-            if ($parsed !== null) {
-                $parsed["groundingUsed"] = true;
-                logDebug("Successfully verified via grounded Gemini ($model)!");
-                return $parsed;
+            if ($httpCode === 200 && !empty($rawResponse)) {
+                $parsed = parseGeminiSearchResponse($rawResponse);
+                if ($parsed !== null) {
+                    $parsed["groundingUsed"] = true;
+                    logDebug("Successfully verified via grounded Gemini ($model)!");
+                    return $parsed;
+                }
+            } elseif ($httpCode === 429) {
+                @file_put_contents($cooldownFile, (string)time());
+                logDebug("Search grounding quota reached (429). Activating 10m fast-skip to direct neural model.");
+                break; // Stop grounded attempts immediately on quota limit
             }
-        } elseif ($httpCode === 429) {
-            logDebug("Search grounding quota reached (429). Fast-failing grounded search to direct neural model.");
-            break; // Stop grounded attempts immediately on quota limit
         }
     }
 
@@ -404,19 +412,21 @@ PROMPT;
                 ]
             ],
             "generationConfig" => [
-                "temperature" => 0.1,
+                "temperature" => 0.05,
                 "topP" => 0.8,
-                "maxOutputTokens" => 1200
+                "maxOutputTokens" => 700
             ]
         ];
 
         $ch = curl_init($endpoint);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_ENCODING, "");
+        curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 8);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 7);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
 
         $rawResponse = curl_exec($ch);
