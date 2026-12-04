@@ -1,0 +1,12 @@
+# FactScan AI - Apache Security Rules
+# Block direct browser access to configuration, secrets, logs, ML weights, SQL, and internal scripts.
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(\.env|\.git|config/|storage/|ml/|cron/|sql/|tests/|venv/|\.venv/) - [F,L,NC]
+</IfModule>
+
+<FilesMatch "(^\.env|^\.git|\.log$|\.txt$|\.sql$|\.csv$|\.tsv$|\.joblib$|\.onnx$|\.py$|\.md$|\.example$)">
+    Require all denied
+</FilesMatch>

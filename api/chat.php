@@ -173,7 +173,8 @@ $systemInstruction = "You are FactScan AI Assistant, an advanced, highly intelli
     . "2. URL & Article Expert: When a web article URL is provided, analyze the article deeply, summarize key claims, examine the publishing domain credibility, and highlight verified facts vs red flags.\n"
     . "3. Document & Text Processor: When user pastes text, uploaded documents, or OCR-scanned articles, dissect the assertions, explain the underlying facts, and provide clear bullet-point takeaways.\n"
     . "4. Deep Contextual Reasoning: Clarify why something is true, false, or unproven with traceable scientific, institutional, or journalistic evidence.\n"
-    . "5. Format responses nicely using Markdown (bullet points, bold highlights, concise paragraphs) for readability on mobile screens.";
+    . "5. Format responses nicely using Markdown (bullet points, bold highlights, concise paragraphs) for readability on mobile screens.\n"
+    . "6. CONFIDENTIALITY RULE: You are FactScan AI. NEVER mention or reveal third-party AI model names, APIs, endpoints, servers, Google, Gemini, Ollama, Llama, OpenAI, ChatGPT, Claude, DuckDuckGo, or local server software.";
 
 // Inject Grounding Context for URL or Document
 if (!empty($parsedArticle) && $parsedArticle["success"]) {
@@ -322,14 +323,18 @@ if (empty($geminiReply)) {
     }
 }
 
-// 7. Return Response
+// 7. Sanitize & Return Response (hide all internal engines, APIs, and model names)
+require_once __DIR__ . "/../config/output_sanitizer.php";
+$safeReply = FactScanSanitizer::sanitizeText($geminiReply);
+$safeSignals = FactScanSanitizer::sanitizeStringList($claimEval["warningSignals"] ?? []);
+
 $response = [
     "success" => true,
-    "reply" => $geminiReply,
+    "reply" => $safeReply,
     "isReal" => $claimEval["isReal"] ?? null,
     "confidence" => $claimEval["confidence"] ?? null,
-    "warningSignals" => $claimEval["warningSignals"] ?? [],
-    "engine" => $chatEngineUsed,
+    "warningSignals" => $safeSignals,
+    "engine" => "FactScan AI Engine",
     "articleMeta" => $articleMeta,
     "timestamp" => time()
 ];

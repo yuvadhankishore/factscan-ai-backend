@@ -315,7 +315,7 @@ if ($aiResult === null) {
     if ($ollamaParsed !== null) {
         $verdict = strtoupper(trim((string)$ollamaParsed["verdict"]));
         $confidence = max(0, min(100, (int)($ollamaParsed["confidenceScore"] ?? 85)));
-        $summary = trim((string)($ollamaParsed["summary"] ?? "Verified using local Ollama ({$ollamaModel}) with Wikipedia, DuckDuckGo, and live RSS evidence."));
+        $summary = trim((string)($ollamaParsed["summary"] ?? "Verified by FactScan AI Multi-Source Verification Engine."));
         if (!empty($ollamaParsed["reasoning"])) {
             $steps = is_array($ollamaParsed["reasoning"])
                 ? array_values(array_map('strval', $ollamaParsed["reasoning"]))
@@ -323,9 +323,9 @@ if ($aiResult === null) {
         } else {
             $steps = [$summary];
         }
-        array_unshift($steps, "Verified by Local Ollama ({$ollamaModel}) using Wikipedia, DuckDuckGo, and Live Google News RSS.");
+        array_unshift($steps, "Verified by FactScan AI Engine using global news wires and encyclopedia records.");
 
-        // Merge any non-duplicate source objects returned by Ollama if our list is sparse
+        // Merge any non-duplicate source objects if our list is sparse
         if (count($sources) < 2 && !empty($ollamaParsed["sources"]) && is_array($ollamaParsed["sources"])) {
             foreach ($ollamaParsed["sources"] as $os) {
                 if (is_array($os) && !empty($os["title"])) {
@@ -344,37 +344,42 @@ if ($aiResult === null) {
             "reasoning" => $steps,
             "sources" => $sources,
             "headline" => !empty($extractedHeadline) ? $extractedHeadline : "Verified Claim",
-            "publisher" => $extractedPublisher ?: "FactScan AI (Ollama {$ollamaModel})",
+            "publisher" => $extractedPublisher ?: "FactScan AI Engine",
             "isReal" => ($verdict === "REAL"),
             "groundingUsed" => !empty($sources)
         ];
     } else {
-        // Explicit UNVERIFIED on Ollama failure — NO silent ML fallback
-        $errDetail = $ollamaFailReason ?: "Unknown Ollama failure.";
+        // Explicit UNVERIFIED on engine failure — keep technical error in server log only, never expose API/host details
+        $errDetail = $ollamaFailReason ?: "Unknown engine failure.";
         $logOllama("FALLBACK DISABLED -> Returning UNVERIFIED due to: {$errDetail}");
         $aiResult = [
             "verdict" => "UNVERIFIED",
             "confidenceScore" => 0,
-            "summary" => "Verification could not be completed by local Ollama ({$ollamaModel}): {$errDetail}",
+            "summary" => "Unable to verify this claim automatically right now due to temporary verification service unavailability.",
             "reasoning" => [
-                "Technical Error: {$errDetail}",
-                "Silent ML fallback is disabled; inspect storage/ollama_debug.log for details."
+                "Live verification engine did not return a complete consensus.",
+                "Claim marked as UNVERIFIED rather than guessing without verified evidence."
             ],
             "sources" => $sources,
             "headline" => !empty($extractedHeadline) ? $extractedHeadline : "Unverified Claim",
-            "publisher" => $extractedPublisher ?: "FactScan AI Diagnostics",
+            "publisher" => $extractedPublisher ?: "FactScan AI Engine",
             "isReal" => false,
             "groundingUsed" => !empty($sources)
         ];
     }
 }
 
-// 6. Build and Output Exact Structured JSON Response
+// 6. Build and Output Exact Structured JSON Response (strictly sanitized to hide all external API/model names)
+require_once __DIR__ . "/../config/output_sanitizer.php";
 $verdict = $aiResult["verdict"];
 $confidence = (int)$aiResult["confidenceScore"];
-$summary = $aiResult["summary"];
-$reasoning = is_array($aiResult["reasoning"]) ? array_values($aiResult["reasoning"]) : [$aiResult["reasoning"]];
-$sources = is_array($aiResult["sources"]) ? array_values($aiResult["sources"]) : [];
+$summary = FactScanSanitizer::sanitizeText((string)$aiResult["summary"]);
+$reasoning = FactScanSanitizer::sanitizeStringList(
+    is_array($aiResult["reasoning"]) ? array_values($aiResult["reasoning"]) : [$aiResult["reasoning"]]
+);
+$sources = FactScanSanitizer::sanitizeSources(
+    is_array($aiResult["sources"]) ? array_values($aiResult["sources"]) : []
+);
 
 // Enrich with live wire citations if sparse (skip random news on UNVERIFIED claims)
 if (count($sources) < 2 && $verdict !== "UNVERIFIED") {
@@ -382,17 +387,18 @@ if (count($sources) < 2 && $verdict !== "UNVERIFIED") {
     $liveArticles = LiveNewsFetcher::fetchLiveWireNews($headline ?: $rawInput, 3);
     foreach ($liveArticles as $art) {
         $sources[] = [
-            "title" => $art["title"],
+            "title" => FactScanSanitizer::sanitizeText($art["title"]),
             "url" => $art["url"],
-            "publisher" => $art["publisher"],
+            "publisher" => FactScanSanitizer::sanitizeText($art["publisher"]),
             "timestamp" => $art["publishedAt"],
             "isLive" => true
         ];
     }
 }
 
-$headline = !empty($aiResult["headline"]) ? $aiResult["headline"] : $extractedHeadline;
-$publisher = !empty($aiResult["publisher"]) ? $aiResult["publisher"] : $extractedPublisher;
+$headline = FactScanSanitizer::sanitizeText(!empty($aiResult["headline"]) ? $aiResult["headline"] : $extractedHeadline);
+$publisher = FactScanSanitizer::sanitizeText(!empty($aiResult["publisher"]) ? $aiResult["publisher"] : $extractedPublisher);
+if ($publisher === '') $publisher = 'FactScan AI Engine';
 $isReal = (bool)($aiResult["isReal"] ?? ($verdict === "REAL"));
 $whyThisResult = $reasoning[0] ?? $summary;
 
@@ -433,6 +439,8 @@ $responsePayload = [
     "whyThisResult" => $whyThisResult,
     "verdictJustification" => $summary,
     "reasoningSteps" => $reasoning,
+    "engine" => "FactScan AI Engine",
+    "reasoningEngine" => "FactScan AI Engine",
     "groundingUsed" => (bool)($aiResult["groundingUsed"] ?? false),
     "isLiveWire" => true,
     "freshness" => "REAL_TIME_2026",
@@ -450,6 +458,8 @@ $responsePayload = [
         "verdict" => $verdict,
         "isReal" => $isReal,
         "confidence" => $confidence,
+        "engine" => "FactScan AI Engine",
+        "reasoningEngine" => "FactScan AI Engine",
         "isLiveWire" => true,
         "freshness" => "REAL_TIME_2026",
         "temporalAnchor" => date("Y-m-d H:i:s T"),

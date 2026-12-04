@@ -349,8 +349,8 @@ class LiveNewsFetcher {
                     "summary" => $ds['snippet'] ?? "",
                     "source_tier" => "WORLD_FACT",
                     "region" => "GLOBAL",
-                    "publishedAt" => "DuckDuckGo Instant Answer",
-                    "origin" => "DUCKDUCKGO"
+                    "publishedAt" => "Reference Knowledge",
+                    "origin" => "KNOWLEDGE_INDEX"
                 ];
             }
         }
@@ -807,10 +807,10 @@ class LiveNewsFetcher {
                 if ($abs !== "") {
                     $abstractSummary = $abs;
                     $sources[] = [
-                        "title" => "DuckDuckGo: " . $heading,
+                        "title" => "Knowledge Reference: " . $heading,
                         "snippet" => mb_substr($abs, 0, 260),
                         "url" => $absUrl,
-                        "publisher" => "DuckDuckGo Instant Answer",
+                        "publisher" => "FactScan Knowledge Index",
                         "isLive" => true
                     ];
                     break;
@@ -819,10 +819,10 @@ class LiveNewsFetcher {
                     $rt = trim((string)$d["RelatedTopics"][0]["Text"]);
                     $rtUrl = trim((string)($d["RelatedTopics"][0]["FirstURL"] ?? $absUrl));
                     $sources[] = [
-                        "title" => "DuckDuckGo: " . $heading,
+                        "title" => "Knowledge Reference: " . $heading,
                         "snippet" => mb_substr($rt, 0, 240),
                         "url" => $rtUrl,
-                        "publisher" => "DuckDuckGo Instant Answer",
+                        "publisher" => "FactScan Knowledge Index",
                         "isLive" => true
                     ];
                     $abstractSummary = $rt;

@@ -44,7 +44,7 @@ echo json_encode([
     "status" => "ONLINE",
     "liveWireStatus" => "LIVE_2026_ACTIVE",
     "dbConnected" => $dbOnline,
-    "apiKeysConfigured" => count(AIKeysConfig::getAllGeminiKeys()),
+    "engineStatus" => "ACTIVE",
     "cacheFileCount" => $cacheFiles,
     "cacheSizeKb" => round($cacheBytes / 1024, 1),
     "memoryUsageMb" => round(memory_get_usage(true) / 1048576, 2),
