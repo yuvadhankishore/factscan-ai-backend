@@ -343,7 +343,7 @@ class LiveNewsFetcher {
         if (!empty($wikiContext['sources'])) {
             foreach ($wikiContext['sources'] as $ws) {
                 $candidates[] = $ws + [
-                    "summary" => $wikiContext['summary'],
+                    "summary" => !empty($ws['snippet']) ? $ws['snippet'] : $wikiContext['summary'],
                     "source_tier" => "WORLD_FACT",
                     "region" => "GLOBAL",
                     "publishedAt" => "Wikipedia Encyclopedia",
@@ -654,9 +654,9 @@ class LiveNewsFetcher {
             $ch = curl_init($url);
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_TIMEOUT => 2,
-                CURLOPT_CONNECTTIMEOUT => 1,
-                CURLOPT_USERAGENT => "FactScanAI-Keyless/1.0 (local verification)",
+                CURLOPT_TIMEOUT => 4,
+                CURLOPT_CONNECTTIMEOUT => 2,
+                CURLOPT_USERAGENT => "FactScanAI/1.0 (local verification)",
                 CURLOPT_SSL_VERIFYPEER => false
             ]);
             $rawJson = @curl_exec($ch);
@@ -687,7 +687,7 @@ class LiveNewsFetcher {
 
         foreach ($items as $item) {
             $title = (string)($item["title"] ?? "");
-            $snippet = strip_tags((string)($item["snippet"] ?? ""));
+            $snippet = preg_replace('/\s+/', ' ', html_entity_decode(trim(strip_tags((string)($item["snippet"] ?? ""))), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
             $combined = $title . " " . $snippet;
             $itemTokens = self::tokenizeForJaccard($combined);
             $jaccard = self::jaccardSimilarity($claimTokens, $itemTokens);
@@ -702,6 +702,7 @@ class LiveNewsFetcher {
             }
             $sources[] = [
                 "title" => "Wikipedia: " . $title,
+                "snippet" => $snippet,
                 "url" => "https://en.wikipedia.org/wiki/" . rawurlencode(str_replace(' ', '_', $title)),
                 "publisher" => "Wikipedia",
                 "isLive" => true

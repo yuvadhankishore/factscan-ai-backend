@@ -190,22 +190,22 @@ if (!empty($parsedArticle) && $parsedArticle["success"]) {
 }
 
 if ($isLikelyClaim && $claimEval) {
-    $verdictStr = !empty($claimEval["isReal"]) ? "REAL / CREDIBLE" : "UNVERIFIED / POTENTIALLY FAKE";
-    $confStr = $claimEval["confidence"] ?? 85;
-    $signalsStr = implode(", ", $claimEval["warningSignals"] ?? []);
-    
-    $systemInstruction .= "\n\n[Temporal Anchor]: Today is " . date("l, F j, Y") . " (2026)."
-        . "\n[Background Intelligence from FactScan Machine Learning Model]:\n"
-        . "- Initial ML Classifier Verdict: $verdictStr ($confStr% confidence)\n"
-        . "- Detected Risk Signals: " . ($signalsStr ?: "Standard journalistic or online pattern") . "\n"
-        . "Use this background data to assist the user informatively and respectfully.";
+    $systemInstruction .= "\n\n[Temporal Anchor]: Today is " . date("Y-m-d") . " (" . date("l, F j, Y") . ").";
 
     require_once __DIR__ . "/../config/live_news_fetcher.php";
-    $liveDispatches = LiveNewsFetcher::fetchLiveWireNews($userMessage, 3);
+    $liveDispatches = LiveNewsFetcher::fetchMultiEditionRss($userMessage, 5);
+    $wikiCtx = LiveNewsFetcher::fetchWikipediaContext($userMessage);
     if (!empty($liveDispatches)) {
-        $systemInstruction .= "\n\n[Live 2026 News Wire Dispatches]:\n";
+        $systemInstruction .= "\n\n[PRIMARY EVIDENCE — Live News Wire Dispatches (en-IN + Global)]:\n";
         foreach ($liveDispatches as $ld) {
             $systemInstruction .= "- [" . $ld["publisher"] . "] " . $ld["title"] . " (" . $ld["publishedAt"] . ")\n";
+        }
+        $systemInstruction .= "Always trust these live accredited wire dispatches (BBC, Al Jazeera, Reuters, AP, ESPN) over generic priors when answering current events.\n";
+    }
+    if (!empty($wikiCtx["sources"])) {
+        $systemInstruction .= "\n\n[Wikipedia Reference Facts]:\n";
+        foreach ($wikiCtx["sources"] as $ws) {
+            $systemInstruction .= "- " . $ws["title"] . ": " . ($ws["snippet"] ?? "") . "\n";
         }
     }
 }
@@ -215,7 +215,7 @@ $messagesPayload = [];
 
 // Convert previous history
 foreach ($history as $h) {
-    $r = ($h["role"] ?? "") === "assistant" || ($h["role"] ?? "") === "model" ? "model" : "user";
+    $r = ($h["role"] ?? "") === "assistant" || ($h["role"] ?? "") === "model" ? "assistant" : "user";
     $c = trim($h["content"] ?? $h["text"] ?? "");
     if ($c !== "") {
         $messagesPayload[] = [
@@ -231,12 +231,63 @@ $messagesPayload[] = [
     "content" => $userMessage
 ];
 
-// 5. Invoke Gemini Conversational Engine
-$activeKey = GeminiConfig::getApiKey($apiKey);
+// 5. Invoke Keyless Local Ollama Conversational Engine (with Wikipedia + Live RSS Context)
 $geminiReply = null;
+$chatEngineUsed = "factscan_ai_copilot";
 
-if (!empty($activeKey)) {
+$ollamaUrl = "http://127.0.0.1:11434/api/chat";
+$ollamaModel = "llama3.2:3b";
+$envFile = __DIR__ . "/../.env";
+if (file_exists($envFile)) {
+    foreach (@file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $el) {
+        $el = trim($el);
+        if ($el === "" || strpos($el, "#") === 0) continue;
+        if (preg_match('/^OLLAMA_URL\s*=\s*(.+)$/i', $el, $m)) {
+            $genUrl = trim($m[1], " \t\n\r\0\x0B\"'");
+            $ollamaUrl = preg_replace('/\/api\/generate$/i', '/api/chat', $genUrl);
+        }
+        if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) {
+            $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
+        }
+    }
+}
+
+if (function_exists("curl_init")) {
+    $ollamaMessages = array_merge(
+        [["role" => "system", "content" => $systemInstruction]],
+        $messagesPayload
+    );
+    $ch = curl_init($ollamaUrl);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT_MS => 400,
+        CURLOPT_TIMEOUT => 45,
+        CURLOPT_HTTPHEADER => ["Content-Type: application/json"],
+        CURLOPT_POSTFIELDS => json_encode([
+            "model" => $ollamaModel,
+            "messages" => $ollamaMessages,
+            "stream" => false,
+            "options" => ["temperature" => 0.2]
+        ])
+    ]);
+    $oResp = @curl_exec($ch);
+    $oHttp = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    @curl_close($ch);
+    if ($oHttp === 200 && $oResp) {
+        $oJson = @json_decode($oResp, true);
+        if (!empty($oJson["message"]["content"])) {
+            $geminiReply = trim((string)$oJson["message"]["content"]);
+            $chatEngineUsed = "ollama_" . $ollamaModel;
+        }
+    }
+}
+
+// Optional Gemini fallback ONLY if an active key was explicitly supplied
+$activeKey = GeminiConfig::getApiKey($apiKey);
+if (empty($geminiReply) && !empty($activeKey)) {
     $geminiReply = GeminiConfig::chat($messagesPayload, $systemInstruction, $activeKey);
+    if (!empty($geminiReply)) $chatEngineUsed = "factscan_neural_copilot";
 }
 
 // 6. Fallback CoPilot Generative Generator (if Gemini API key is unset or network offline)
@@ -277,7 +328,7 @@ $response = [
     "isReal" => $claimEval["isReal"] ?? null,
     "confidence" => $claimEval["confidence"] ?? null,
     "warningSignals" => $claimEval["warningSignals"] ?? [],
-    "engine" => !empty($activeKey) ? "factscan_neural_copilot" : "factscan_ai_copilot",
+    "engine" => $chatEngineUsed,
     "articleMeta" => $articleMeta,
     "timestamp" => time()
 ];
