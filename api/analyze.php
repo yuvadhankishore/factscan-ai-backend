@@ -136,8 +136,9 @@ if (!empty($geminiApiKey)) {
     logDebug("INFO: Running in 100% keyless mode (Local ML Ensemble + Live Google News RSS Grounding).");
 }
 
-// 5. Keyless Verification Pipeline: Local ML Ensemble + Live RSS Cross-Checking + Optional Ollama
+// 5. Evidence-Grounded Keyless Pipeline: Local ML + Hybrid Global Index/RSS/WorldFacts + Local Ollama (qwen3:4b)
 if ($aiResult === null) {
+    require_once __DIR__ . "/../config/db.php";
     require_once __DIR__ . "/../ml/factcheck_engine.php";
     require_once __DIR__ . "/../config/live_news_fetcher.php";
 
@@ -145,76 +146,27 @@ if ($aiResult === null) {
     $sourceUrlArg = isset($targetUrl) && !empty($targetUrl) ? $targetUrl : null;
     $local = FactCheckEngine::evaluate($contentToVerify, $type, $sourceUrlArg, $reqUserId > 0 ? $reqUserId : null);
 
-    $verdict = $local["verdict"] ?? ($local["isReal"] ? "REAL" : "FAKE");
-    $confidence = (int)($local["confidence"] ?? 88);
-    $summary = $local["summary"] ?? "Verified using FactScan AI keyless local ML & RSS consensus.";
-    $why = $local["whyThisResult"] ?? "Evaluated against local ML ensemble and live news wires.";
+    $mlVerdict = strtoupper((string)($local["verdict"] ?? ($local["isReal"] ? "REAL" : "FAKE")));
+    if ($mlVerdict === "MISLEADING") $mlVerdict = "FAKE";
+    $mlConfidence = (int)($local["confidence"] ?? 80);
+    $summary = $local["summary"] ?? "Evaluated using FactScan AI global hybrid verification engine.";
+    $why = $local["whyThisResult"] ?? "Evaluated against global news index, live RSS wires, and world knowledge.";
     $steps = is_array($local["reasoningSteps"] ?? null) ? $local["reasoningSteps"] : [$why];
-    $engineUsed = $local["engine"] ?? "factscan_ai_engine";
+    $engineUsed = (string)($local["engine"] ?? "factscan_ai_engine");
 
-    // Keyless Live Google News RSS + Wikipedia Knowledge Grounding (zero API keys)
-    $rssCheck = LiveNewsFetcher::crossCheckClaimWithRss($extractedHeadline ?: $contentToVerify, 5);
-    $wikiCheck = LiveNewsFetcher::fetchWikipediaContext($extractedHeadline ?: $contentToVerify);
-    $hardRuleEngines = ["hoax_rule_registry", "satire_domain_registry", "geopolitical_truth_validator", "user_domain_watchlist"];
+    // Hybrid Real-Time + Indexed Retrieval (MySQL global_news_index + live en-IN/en-US RSS + world_facts + Wikipedia)
+    $claimQuery = $extractedHeadline ?: $contentToVerify;
+    $hybrid = LiveNewsFetcher::retrieveHybridEvidence($claimQuery, $conn ?? null, 8);
+    $topEvidence = $hybrid["topArticles"] ?? [];
+    $hardRuleEngines = [
+        "hoax_rule_registry", "satire_domain_registry", "geopolitical_truth_validator",
+        "geopolitical_affirmative_validator", "user_domain_watchlist", "accredited_domain_whitelist",
+        "sensationalism_detector"
+    ];
 
-    if ($verdict === "MISLEADING") {
-        $verdict = "FAKE";
-    }
-
-    if ($rssCheck["overrideVerdict"] === "FAKE" || !empty($wikiCheck["isMythOrHoax"])) {
-        $verdict = "FAKE";
-        $confidence = min(98, max($confidence, 88) + (int)$rssCheck["confidenceDelta"]);
-        array_unshift($steps, $rssCheck["corroborationSummary"]);
-        if (!empty($wikiCheck["summary"])) {
-            $steps[] = $wikiCheck["summary"];
-        }
-    } elseif ($rssCheck["overrideVerdict"] === "REAL" && !in_array($engineUsed, $hardRuleEngines, true)) {
-        $verdict = "REAL";
-        $confidence = min(98, max(78, $confidence) + (int)$rssCheck["confidenceDelta"]);
-        array_unshift($steps, $rssCheck["corroborationSummary"]);
-        if ($rssCheck["accreditedMatches"] >= 1) {
-            $summary = "Live Google News RSS cross-checking corroborated this claim across " . $rssCheck["accreditedMatches"] . " accredited wire source(s). " . $summary;
-        }
-    } else {
-        $steps[] = $rssCheck["corroborationSummary"];
-        if (!empty($wikiCheck["summary"])) {
-            $steps[] = $wikiCheck["summary"];
-        }
-        if (!empty($wikiCheck["matched"]) && empty($wikiCheck["isMythOrHoax"]) && !in_array($engineUsed, $hardRuleEngines, true) && $verdict !== "REAL" && $wikiCheck["overlap"] >= 0.25) {
-            $verdict = "REAL";
-            $confidence = max($confidence, 82);
-        }
-    }
-
-    $sources = [];
-    if (!empty($rssCheck["matchedSources"])) {
-        foreach ($rssCheck["matchedSources"] as $art) {
-            $sources[] = [
-                "title" => $art["title"] ?? "Live Wire Headline",
-                "url" => $art["url"] ?? "https://news.google.com",
-                "publisher" => $art["publisher"] ?? "Google News RSS",
-                "timestamp" => $art["publishedAt"] ?? "",
-                "isLive" => true
-            ];
-        }
-    }
-    if (!empty($wikiCheck["sources"])) {
-        foreach ($wikiCheck["sources"] as $ws) {
-            $sources[] = $ws;
-        }
-    }
-    if (!empty($local["verifiedSources"]) && is_array($local["verifiedSources"])) {
-        foreach ($local["verifiedSources"] as $vs) {
-            $sources[] = [
-                "title" => is_array($vs) ? ($vs["title"] ?? "Accredited Wire") : (string)$vs,
-                "url" => is_array($vs) ? ($vs["url"] ?? "https://news.google.com") : "https://news.google.com"
-            ];
-        }
-    }
-
-    // Optional local Ollama generative summary refinement (disabled unless OLLAMA_URL is uncommented in .env)
+    // Load Ollama config from env / .env (defaults to http://127.0.0.1:11434/api/generate & qwen3:4b)
     $ollamaUrl = trim((string)(getenv("OLLAMA_URL") ?: ""));
-    $ollamaModel = trim((string)(getenv("OLLAMA_MODEL") ?: "llama3.2:3b"));
+    $ollamaModel = trim((string)(getenv("OLLAMA_MODEL") ?: "qwen3:4b"));
     if (empty($ollamaUrl) && file_exists($backendRoot . "/.env")) {
         $envLines = @file($backendRoot . "/.env", FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
         foreach ($envLines as $el) {
@@ -224,27 +176,147 @@ if ($aiResult === null) {
             if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
         }
     }
+
+    $ollamaParsed = null;
     if (!empty($ollamaUrl) && function_exists("curl_init")) {
+        $evidenceLines = [];
+        foreach ($topEvidence as $idx => $ev) {
+            $num = $idx + 1;
+            $tier = $ev["source_tier"] ?? "MAINSTREAM";
+            $pub = $ev["publisher"] ?? "Source";
+            $tit = $ev["title"] ?? "";
+            $sum = mb_substr((string)($ev["summary"] ?? ""), 0, 180);
+            $scorePct = round(((float)($ev["matchScore"] ?? 0)) * 100);
+            $evidenceLines[] = "{$num}. [{$tier}] {$pub} (overlap {$scorePct}%): {$tit} — {$sum}";
+        }
+        $evidenceBlock = !empty($evidenceLines) ? implode("\n", $evidenceLines) : "None retrieved (0 confirming or refuting sources found).";
+
+        $prompt = "You are FactScan AI, a strict evidence-grounded fact-checker. Analyze the CLAIM using ONLY the RETRIEVED_EVIDENCE and LOCAL_ML_SIGNAL below.\n\n"
+            . "CLAIM: \"{$contentToVerify}\"\n"
+            . "LOCAL_ML_SIGNAL: verdict={$mlVerdict}, confidence={$mlConfidence}%, engine={$engineUsed}\n"
+            . "RETRIEVED_EVIDENCE (Top " . count($topEvidence) . " global articles/fact-checks/world facts):\n{$evidenceBlock}\n\n"
+            . "STRICT EVIDENCE RULES:\n"
+            . "1. If a FACTCHECK source debunks the claim or wire news / world facts contradict it -> verdict MUST be \"FAKE\".\n"
+            . "2. If 2+ independent WIRE/MAINSTREAM outlets confirm the claim OR an authoritative WORLD_FACT directly confirms it -> verdict MUST be \"REAL\".\n"
+            . "3. If zero credible sources confirm or refute a specific news claim (and local engine is not a definitive rule match) -> verdict MUST be \"UNVERIFIED\" (never fabricate confirmation).\n\n"
+            . "Return ONLY valid JSON with keys: {\"verdict\":\"REAL|FAKE|UNVERIFIED\",\"confidenceScore\":0-100,\"summary\":\"2 concise evidence-grounded sentences\",\"reasoning\":[\"step 1\",\"step 2\",\"step 3\"]}.";
+
         $ch = curl_init($ollamaUrl);
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => 3,
-            CURLOPT_CONNECTTIMEOUT => 1,
+            CURLOPT_CONNECTTIMEOUT_MS => 250,
+            CURLOPT_TIMEOUT => 12,
             CURLOPT_HTTPHEADER => ["Content-Type: application/json"],
             CURLOPT_POSTFIELDS => json_encode([
                 "model" => $ollamaModel,
-                "prompt" => "In 2 concise sentences, explain why this claim is {$verdict} ({$confidence}% confidence): " . mb_substr($contentToVerify, 0, 300),
-                "stream" => false
+                "prompt" => $prompt,
+                "format" => "json",
+                "stream" => false,
+                "options" => ["temperature" => 0.1]
             ])
         ]);
         $ollamaResp = @curl_exec($ch);
+        $ollamaHttp = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         @curl_close($ch);
-        if ($ollamaResp) {
+
+        if ($ollamaHttp === 200 && $ollamaResp) {
             $oJson = @json_decode($ollamaResp, true);
-            if (!empty($oJson["response"])) {
-                $summary = trim((string)$oJson["response"]);
+            $rawContent = $oJson["response"] ?? "";
+            $structured = @json_decode($rawContent, true);
+            if (is_array($structured) && !empty($structured["verdict"])) {
+                $candV = strtoupper(trim((string)$structured["verdict"]));
+                if (in_array($candV, ["REAL", "FAKE", "UNVERIFIED"], true)) {
+                    $ollamaParsed = $structured;
+                }
             }
+        }
+    }
+
+    // Resolve final verdict/confidence/summary/reasoning with strict rule enforcement
+    $confirmingOutlets = (int)($hybrid["confirmingOutletsCount"] ?? 0);
+    $debunkMatches = (int)($hybrid["factCheckerDebunkMatches"] ?? 0);
+    $wikiCtx = $hybrid["wikiContext"] ?? [];
+    $worldOverlap = (float)($hybrid["worldFactBestOverlap"] ?? 0.0);
+    $suggested = (string)($hybrid["suggestedVerdict"] ?? "UNVERIFIED");
+
+    if ($ollamaParsed !== null && !in_array($engineUsed, $hardRuleEngines, true)) {
+        $verdict = strtoupper(trim((string)$ollamaParsed["verdict"]));
+        $confidence = max(1, min(99, (int)($ollamaParsed["confidenceScore"] ?? $mlConfidence)));
+        if (!empty($ollamaParsed["summary"])) {
+            $summary = trim((string)$ollamaParsed["summary"]);
+        }
+        if (!empty($ollamaParsed["reasoning"]) && is_array($ollamaParsed["reasoning"])) {
+            $steps = array_values(array_map('strval', $ollamaParsed["reasoning"]));
+        }
+        // Guardrail: enforce strict rules even over LLM output
+        if ($debunkMatches > 0 || !empty($wikiCtx["isMythOrHoax"])) {
+            $verdict = "FAKE";
+            $confidence = max($confidence, 92);
+        } elseif ($confirmingOutlets >= 2) {
+            $verdict = "REAL";
+            $confidence = max($confidence, 90);
+        } elseif ($verdict === "REAL" && $confirmingOutlets < 2 && $worldOverlap < 0.30 && (empty($wikiCtx["matched"]) || ($wikiCtx["overlap"] ?? 0) < 0.25)) {
+            $verdict = "UNVERIFIED";
+            $confidence = min($confidence, 55);
+            $summary = "Insufficient global wire or encyclopedic confirmation: fewer than 2 independent accredited sources corroborate this claim, so it is marked UNVERIFIED rather than guessing.";
+        }
+        array_unshift($steps, "Local Ollama ({$ollamaModel}) + " . $hybrid["corroborationSummary"]);
+    } else {
+        // Automatic deterministic fallback when Ollama is offline OR when a deterministic rule engine fired
+        if ($debunkMatches > 0 || !empty($wikiCtx["isMythOrHoax"])) {
+            $verdict = "FAKE";
+            $confidence = max($mlConfidence, 94);
+            array_unshift($steps, $hybrid["corroborationSummary"]);
+            if (!empty($wikiCtx["summary"])) $steps[] = $wikiCtx["summary"];
+            $summary = ($mlVerdict === "REAL")
+                ? "Fact-checking archives and knowledge verification refuted this claim despite superficial news phrasing."
+                : "Fact-checking archives and knowledge verification refuted this claim. " . $summary;
+        } elseif (in_array($engineUsed, $hardRuleEngines, true)) {
+            $verdict = $mlVerdict;
+            $confidence = $mlConfidence;
+            $steps[] = $hybrid["corroborationSummary"];
+        } elseif ($suggested === "REAL") {
+            $verdict = "REAL";
+            $confidence = min(98, max(86, $mlConfidence));
+            array_unshift($steps, $hybrid["corroborationSummary"]);
+            if ($confirmingOutlets >= 2) {
+                $outletNames = implode(", ", array_slice($hybrid["confirmingOutlets"], 0, 4));
+                $summary = "Corroborated as authentic across {$confirmingOutlets} independent global/mainstream news outlets ({$outletNames}) with no contradicting fact-check debunks.";
+            } else {
+                $summary = "Verified against FactScan AI's World Knowledge Registry and encyclopedic archives with consistent factual alignment.";
+                if (!empty($wikiCtx["summary"])) {
+                    $steps[] = $wikiCtx["summary"];
+                }
+            }
+        } else {
+            // Zero confirming/refuting sources and no hard factual rule match -> UNVERIFIED (never fabricate confirmation!)
+            $verdict = "UNVERIFIED";
+            $confidence = 52;
+            $summary = "Insufficient independent evidence found across the global news index, live RSS wires, or world knowledge database to confirm or refute this claim.";
+            array_unshift($steps, $hybrid["corroborationSummary"]);
+            if (!empty($wikiCtx["summary"])) $steps[] = $wikiCtx["summary"];
+        }
+    }
+
+    $sources = [];
+    foreach ($topEvidence as $art) {
+        $sources[] = [
+            "title" => $art["title"] ?? "Global News Report",
+            "url" => $art["url"] ?? "https://news.google.com",
+            "publisher" => $art["publisher"] ?? "Accredited Wire",
+            "sourceTier" => $art["source_tier"] ?? "MAINSTREAM",
+            "region" => $art["region"] ?? "GLOBAL",
+            "timestamp" => $art["publishedAt"] ?? "",
+            "isLive" => true
+        ];
+    }
+    if (count($sources) < 2 && !empty($local["verifiedSources"]) && is_array($local["verifiedSources"]) && $verdict !== "UNVERIFIED") {
+        foreach ($local["verifiedSources"] as $vs) {
+            $sources[] = [
+                "title" => is_array($vs) ? ($vs["title"] ?? "Accredited Wire") : (string)$vs,
+                "url" => is_array($vs) ? ($vs["url"] ?? "https://news.google.com") : "https://news.google.com"
+            ];
         }
     }
 
@@ -255,9 +327,9 @@ if ($aiResult === null) {
         "reasoning" => $steps,
         "sources" => $sources,
         "headline" => !empty($extractedHeadline) ? $extractedHeadline : ($local["headline"] ?? "Verified Claim"),
-        "publisher" => $extractedPublisher ?: ($local["publisher"] ?? "FactScan AI Keyless Engine"),
+        "publisher" => $extractedPublisher ?: ($local["publisher"] ?? "FactScan AI Global Engine"),
         "isReal" => ($verdict === "REAL"),
-        "groundingUsed" => !empty($rssCheck["matchedSources"])
+        "groundingUsed" => !empty($topEvidence)
     ];
 }
 
@@ -268,8 +340,8 @@ $summary = $aiResult["summary"];
 $reasoning = is_array($aiResult["reasoning"]) ? array_values($aiResult["reasoning"]) : [$aiResult["reasoning"]];
 $sources = is_array($aiResult["sources"]) ? array_values($aiResult["sources"]) : [];
 
-// Enrich with live wire citations if sparse
-if (count($sources) < 2) {
+// Enrich with live wire citations if sparse (skip random news on UNVERIFIED claims)
+if (count($sources) < 2 && $verdict !== "UNVERIFIED") {
     require_once __DIR__ . "/../config/live_news_fetcher.php";
     $liveArticles = LiveNewsFetcher::fetchLiveWireNews($headline ?: $rawInput, 3);
     foreach ($liveArticles as $art) {
