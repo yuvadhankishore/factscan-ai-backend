@@ -235,4 +235,92 @@ class LiveNewsFetcher {
         $union = count(array_unique(array_merge($a, $b)));
         return $union > 0 ? ($inter / $union) : 0.0;
     }
+
+    /**
+     * Keyless Wikipedia Knowledge Grounding (zero API key, cached 5 minutes).
+     */
+    public static function fetchWikipediaContext(string $claim): array {
+        $keywords = self::extractSearchKeywords($claim);
+        if ($keywords === '') {
+            return ["matched" => false, "isMythOrHoax" => false, "overlap" => 0.0, "sources" => [], "summary" => ""];
+        }
+
+        $cacheDir = dirname(__DIR__) . "/storage/cache";
+        if (!is_dir($cacheDir)) @mkdir($cacheDir, 0777, true);
+        $cacheFile = $cacheDir . "/wiki_" . md5(mb_strtolower($keywords)) . ".json";
+
+        $rawJson = null;
+        if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < 300)) {
+            $rawJson = @file_get_contents($cacheFile);
+        } else {
+            $url = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" . urlencode($keywords) . "&utf8=1&format=json&srlimit=3";
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => 2,
+                CURLOPT_CONNECTTIMEOUT => 1,
+                CURLOPT_USERAGENT => "FactScanAI-Keyless/1.0 (local verification)",
+                CURLOPT_SSL_VERIFYPEER => false
+            ]);
+            $rawJson = @curl_exec($ch);
+            $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            @curl_close($ch);
+            if ($code === 200 && $rawJson) {
+                @file_put_contents($cacheFile, $rawJson);
+            } else {
+                $rawJson = null;
+            }
+        }
+
+        if (!$rawJson) {
+            return ["matched" => false, "isMythOrHoax" => false, "overlap" => 0.0, "sources" => [], "summary" => ""];
+        }
+
+        $data = @json_decode($rawJson, true);
+        $items = $data["query"]["search"] ?? [];
+        if (empty($items)) {
+            return ["matched" => false, "isMythOrHoax" => false, "overlap" => 0.0, "sources" => [], "summary" => ""];
+        }
+
+        $claimTokens = self::tokenizeForJaccard($claim);
+        $bestOverlap = 0.0;
+        $isMythOrHoax = false;
+        $sources = [];
+        $topTitle = "";
+
+        foreach ($items as $item) {
+            $title = (string)($item["title"] ?? "");
+            $snippet = strip_tags((string)($item["snippet"] ?? ""));
+            $combined = $title . " " . $snippet;
+            $overlap = self::jaccardSimilarity($claimTokens, self::tokenizeForJaccard($combined));
+            if ($overlap > $bestOverlap) {
+                $bestOverlap = $overlap;
+                $topTitle = $title;
+            }
+            if (preg_match('/\b(hoax|pseudoscience|conspiracy theory|misconception|urban legend|debunked|quackery|scientifically unfounded)\b/i', $combined)) {
+                $isMythOrHoax = true;
+            }
+            $sources[] = [
+                "title" => "Wikipedia: " . $title,
+                "url" => "https://en.wikipedia.org/wiki/" . rawurlencode(str_replace(' ', '_', $title)),
+                "publisher" => "Wikipedia",
+                "isLive" => true
+            ];
+        }
+
+        $matched = ($bestOverlap >= 0.15);
+        $summary = $isMythOrHoax
+            ? "Wikipedia knowledge check flagged related topics as a documented misconception/hoax ({$topTitle})."
+            : ($matched
+                ? "Wikipedia knowledge check found matching encyclopedic context: \"{$topTitle}\" (" . round($bestOverlap * 100) . "% overlap)."
+                : "Wikipedia check found no direct encyclopedic match.");
+
+        return [
+            "matched" => $matched,
+            "isMythOrHoax" => $isMythOrHoax,
+            "overlap" => round($bestOverlap, 3),
+            "sources" => array_slice($sources, 0, 2),
+            "summary" => $summary
+        ];
+    }
 }

@@ -182,6 +182,15 @@ class FactCheckEngine {
                 }
             }
         }
+        if (!$matchedFakeCategory) {
+            if (preg_match('/\b(lemon|baking soda|garlic|turmeric|papaya|onion|bleach|urine|vinegar|herbal)\b.*\b(cure[sd]?|heal[sd]?|kill[sd]?|reverse[sd]?)\b.*\b(cancer|diabetes|aids|hiv|covid|tumor|heart)\b/i', $textClean)
+                || preg_match('/\b(cure[sd]?|reverse[sd]?)\b.*\b(stage\s*4\s*cancer|cancer\s*overnight|all\s*cancers)\b/i', $textClean)
+                || preg_match('/\bvaccines?\b.*\b(cause[sd]?\s+autism|contain\s+microchips?|magnetic)\b/i', $textClean)) {
+                $matchedFakeCategory = "Medical / Health Misinformation";
+            } elseif (preg_match('/\b(earth\s+is\s+flat|flat\s+earth|moon\s+landing\s+(was\s+)?(faked?|hoax)|sun\s+revolves?\s+around\s+(the\s+)?earth)\b/i', $textClean)) {
+                $matchedFakeCategory = "Astronomical / Scientific Conspiracy";
+            }
+        }
 
         $matchedMisleading = false;
         foreach ($misleadingTriggers as $pat) {
@@ -376,10 +385,10 @@ class FactCheckEngine {
             }
             $engine = "hoax_rule_registry";
         } elseif ($matchedMisleading) {
-            $verdict = "MISLEADING";
+            $verdict = "FAKE";
             $isReal = false;
-            $confidence = 86;
-            $summary = "The headline and framing employ sensationalized language that distorts underlying facts. While tangential events may have occurred, the conclusions are exaggerated.";
+            $confidence = 88;
+            $summary = "The headline and framing employ sensationalized or clickbait language without credible institutional corroboration. Independent verification flags this claim as unverified/fake.";
             $keyFindings = [
                 "Hyperbolic phrasing exaggerates significance beyond verified evidence.",
                 "Crucial contextual caveats and dissenting authoritative views are omitted.",

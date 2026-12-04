@@ -152,14 +152,22 @@ if ($aiResult === null) {
     $steps = is_array($local["reasoningSteps"] ?? null) ? $local["reasoningSteps"] : [$why];
     $engineUsed = $local["engine"] ?? "factscan_ai_engine";
 
-    // Keyless Live Google News RSS Cross-Checking (Jaccard keyword overlap)
+    // Keyless Live Google News RSS + Wikipedia Knowledge Grounding (zero API keys)
     $rssCheck = LiveNewsFetcher::crossCheckClaimWithRss($extractedHeadline ?: $contentToVerify, 5);
+    $wikiCheck = LiveNewsFetcher::fetchWikipediaContext($extractedHeadline ?: $contentToVerify);
     $hardRuleEngines = ["hoax_rule_registry", "satire_domain_registry", "geopolitical_truth_validator", "user_domain_watchlist"];
 
-    if ($rssCheck["overrideVerdict"] === "FAKE") {
+    if ($verdict === "MISLEADING") {
         $verdict = "FAKE";
-        $confidence = min(98, max($confidence, 86) + (int)$rssCheck["confidenceDelta"]);
+    }
+
+    if ($rssCheck["overrideVerdict"] === "FAKE" || !empty($wikiCheck["isMythOrHoax"])) {
+        $verdict = "FAKE";
+        $confidence = min(98, max($confidence, 88) + (int)$rssCheck["confidenceDelta"]);
         array_unshift($steps, $rssCheck["corroborationSummary"]);
+        if (!empty($wikiCheck["summary"])) {
+            $steps[] = $wikiCheck["summary"];
+        }
     } elseif ($rssCheck["overrideVerdict"] === "REAL" && !in_array($engineUsed, $hardRuleEngines, true)) {
         $verdict = "REAL";
         $confidence = min(98, max(78, $confidence) + (int)$rssCheck["confidenceDelta"]);
@@ -169,6 +177,13 @@ if ($aiResult === null) {
         }
     } else {
         $steps[] = $rssCheck["corroborationSummary"];
+        if (!empty($wikiCheck["summary"])) {
+            $steps[] = $wikiCheck["summary"];
+        }
+        if (!empty($wikiCheck["matched"]) && empty($wikiCheck["isMythOrHoax"]) && !in_array($engineUsed, $hardRuleEngines, true) && $verdict !== "REAL" && $wikiCheck["overlap"] >= 0.25) {
+            $verdict = "REAL";
+            $confidence = max($confidence, 82);
+        }
     }
 
     $sources = [];
@@ -181,6 +196,11 @@ if ($aiResult === null) {
                 "timestamp" => $art["publishedAt"] ?? "",
                 "isLive" => true
             ];
+        }
+    }
+    if (!empty($wikiCheck["sources"])) {
+        foreach ($wikiCheck["sources"] as $ws) {
+            $sources[] = $ws;
         }
     }
     if (!empty($local["verifiedSources"]) && is_array($local["verifiedSources"])) {
