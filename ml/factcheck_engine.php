@@ -294,6 +294,61 @@ class FactCheckEngine {
                 ],
                 "signals" => ["Geographical misconception: Africa is a continent"]
             ];
+        } elseif (preg_match('/\bwater\s+boils\s+at\s+(\d+)\s*(?:degrees?\s*)?(?:c|celsius)\b/i', $textClean, $bm) && (int)$bm[1] !== 100) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: Water Boils at 100°C at Standard Pressure",
+                "summary" => "Pure water boils at 100°C (212°F) at standard atmospheric pressure (1 atm), not {$bm[1]}°C.",
+                "findings" => [
+                    "Standard boiling point of water at sea level is 100°C (212°F).",
+                    "Claimed boiling temperature ({$bm[1]}°C) contradicts physical chemistry constants."
+                ],
+                "signals" => ["Scientific constant mismatch: boiling point of water"]
+            ];
+        } elseif (preg_match('/\bsun\s+rises?\s+in\s+the\s+(west|north|south)\b/i', $textClean, $sm)) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: The Sun Rises in the East",
+                "summary" => "Due to Earth's eastward rotation on its axis, the Sun rises in the east and sets in the west, not in the {$sm[1]}.",
+                "findings" => [
+                    "Earth rotates counterclockwise (west to east) when viewed from above the North Pole.",
+                    "Solar sunrise occurs in the eastern horizon."
+                ],
+                "signals" => ["Astronomical direction error"]
+            ];
+        } elseif (preg_match('/\bhumans?\s+have\s+(\d+|two|three|four|five)\s+hearts?\b/i', $textClean, $hm) && !in_array(strtolower($hm[1]), ['1', 'one'], true)) {
+            $matchedGeoError = [
+                "headline" => "Fact Check: Humans Have One Heart",
+                "summary" => "Human anatomy has a single four-chambered heart, not {$hm[1]} hearts.",
+                "findings" => [
+                    "Normal human cardiovascular anatomy consists of exactly one heart.",
+                    "Claim contradicts established medical and anatomical science."
+                ],
+                "signals" => ["Anatomical falsehood detected"]
+            ];
+        } else {
+            // World capital contradiction check
+            $capitalTruth = [
+                "paris" => "france", "london" => "united kingdom", "tokyo" => "japan",
+                "new delhi" => "india", "delhi" => "india", "beijing" => "china",
+                "berlin" => "germany", "rome" => "italy", "madrid" => "spain",
+                "ottawa" => "canada", "canberra" => "australia", "moscow" => "russia",
+                "washington" => "united states", "seoul" => "south korea", "brasilia" => "brazil"
+            ];
+            if (preg_match('/\b(paris|london|tokyo|new delhi|delhi|beijing|berlin|rome|madrid|ottawa|canberra|moscow|washington|seoul|brasilia)\b.*\bcapital\s+of\b\s+([a-z\s]+)/i', $textClean, $cm)) {
+                $cityKey = strtolower(trim($cm[1]));
+                $claimedCountry = strtolower(trim(preg_replace('/\b(the|republic of)\b/i', '', $cm[2])));
+                $trueCountry = $capitalTruth[$cityKey] ?? null;
+                if ($trueCountry && strpos($claimedCountry, $trueCountry) === false && !($trueCountry === "united kingdom" && strpos($claimedCountry, "uk") !== false) && !($trueCountry === "united states" && strpos($claimedCountry, "usa") !== false)) {
+                    $matchedGeoError = [
+                        "headline" => "Fact Check: Capital City Mismatch",
+                        "summary" => ucwords($cityKey) . " is the capital of " . ucwords($trueCountry) . ", not " . ucwords(trim($cm[2])) . ".",
+                        "findings" => [
+                            ucwords($cityKey) . " is the official capital of " . ucwords($trueCountry) . ".",
+                            "Asserting it as the capital of " . ucwords(trim($cm[2])) . " is factually incorrect."
+                        ],
+                        "signals" => ["Geographic capital mismatch detected"]
+                    ];
+                }
+            }
         }
 
         // 3. Python ML Inference (Multi-Branch Ensemble + Knowledge Calibration)

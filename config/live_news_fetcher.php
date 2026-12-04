@@ -135,8 +135,12 @@ class LiveNewsFetcher {
 
             $headlineTokens = self::tokenizeForJaccard($title);
             $jaccard = self::jaccardSimilarity($claimTokens, $headlineTokens);
-            if ($jaccard > $bestJaccard) {
-                $bestJaccard = $jaccard;
+            $coverage = !empty($claimTokens)
+                ? (count(array_intersect($claimTokens, $headlineTokens)) / count($claimTokens))
+                : 0.0;
+            $matchScore = max($jaccard, $coverage * 0.75);
+            if ($matchScore > $bestJaccard) {
+                $bestJaccard = $matchScore;
             }
 
             $isFactChecker = false;
@@ -163,14 +167,14 @@ class LiveNewsFetcher {
                 }
             }
 
-            if ($isFactChecker && $hasDebunkTerm && $jaccard >= 0.12) {
+            if ($isFactChecker && $hasDebunkTerm && $matchScore >= 0.12) {
                 $factCheckerDebunkMatches++;
-                $matchedSources[] = $art + ['jaccard' => round($jaccard, 3), 'role' => 'FACT_CHECK_DEBUNK'];
-            } elseif ($jaccard >= 0.18 || ($isAccredited && $jaccard >= 0.12)) {
+                $matchedSources[] = $art + ['jaccard' => round($matchScore, 3), 'role' => 'FACT_CHECK_DEBUNK'];
+            } elseif ($matchScore >= 0.22 || ($isAccredited && $matchScore >= 0.15)) {
                 if ($isAccredited) {
                     $accreditedMatches++;
                 }
-                $matchedSources[] = $art + ['jaccard' => round($jaccard, 3), 'role' => $isAccredited ? 'ACCREDITED_WIRE' : 'RSS_MATCH'];
+                $matchedSources[] = $art + ['jaccard' => round($matchScore, 3), 'role' => $isAccredited ? 'ACCREDITED_WIRE' : 'RSS_MATCH'];
             }
         }
 
