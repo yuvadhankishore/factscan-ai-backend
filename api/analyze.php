@@ -128,9 +128,13 @@ if (!$forceRefresh && file_exists($cacheFile) && (time() - filemtime($cacheFile)
     }
 }
 
-// 4. Keyless Mode Enforced: Skip external paid Gemini API calls and route straight to Evidence + Local Ollama
+// 4. Primary: Call Gemini REST API (with Wikipedia + DuckDuckGo + Google News RSS + Search Grounding)
 $aiResult = null;
-logDebug("INFO: Running in 100% keyless mode (Wikipedia + DuckDuckGo + Google News RSS + Local Ollama).");
+if (!empty($geminiApiKey)) {
+    $aiResult = callGeminiWithSearchGrounding($contentToVerify, $geminiApiKey, $extractedHeadline, $extractedPublisher);
+} else {
+    logDebug("INFO: No GEMINI_API_KEY configured; routing directly to Local Ollama + Hybrid Evidence.");
+}
 
 // 5. Evidence-Grounded Keyless Pipeline: Wikipedia + DuckDuckGo + Google News RSS + Local Ollama (no silent ML fallback)
 if ($aiResult === null) {
@@ -481,9 +485,10 @@ exit();
 function callGeminiWithSearchGrounding(string $content, string $apiKey, string $hintTitle, string $hintPub): ?array {
     $modelsToTry = [
         "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
         "gemini-flash-latest",
-        "gemini-3.1-flash-lite",
-        "gemini-3.8-flash"
+        "gemini-3.1-flash-lite"
     ];
 
     $cleanContent = mb_substr($content, 0, 7000);
@@ -492,11 +497,11 @@ function callGeminiWithSearchGrounding(string $content, string $apiKey, string $
     $systemPrompt = <<<PROMPT
 You are FactScan AI, a real-time investigative fact-checking intelligence agent.
 TEMPORAL ANCHOR: Today is {$currentDateStr}. You are evaluating this claim in real-time in year 2026.
-Verify the factual accuracy against the latest 2026 news updates, official sovereign registries, and accredited news wire reports (Reuters, AP, BBC, AFP, Bloomberg, ANI, Press Trust of India).
+Verify the factual accuracy against the latest 2026 news updates, Wikipedia/DuckDuckGo reference facts, official sovereign registries, and accredited news wire reports (Reuters, AP, BBC, AFP, Bloomberg, ANI, Press Trust of India).
 Do NOT treat modern 2026 developments as future events. If a claim involves recent breaking news, evaluate the latest public record as of {$currentDateStr}.
 CALIBRATION:
 - REAL: Confirmed by accredited wire reporting, peer-reviewed consensus, or official institutional records.
-- FAKE: Demonstrably false, fabricated, pseudoscientific (e.g. miracle cures), or contradicted by official records.
+- FAKE: Demonstrably false, fabricated, factually wrong questions/premises (e.g. 'Is India a state?' -> FAKE because India is a sovereign country; 'is dhoni a tennis player' -> FAKE because MS Dhoni is a cricketer), pseudoscientific miracle cures, or contradicted by official records.
 - MISLEADING: Mixes a real fact with distorted context, exaggerated numbers, or recycled old media.
 - UNVERIFIED: Insufficient credible public evidence to confirm or refute right now.
 NEVER return canned or outdated static messages. Every verdict and reasoning bullet must specifically address the named entities, dates, locations, and contemporary context of the claim.
@@ -521,15 +526,32 @@ PROMPT;
 
     $userMessage = "INVESTIGATE THIS CONTENT FOR FACTUAL AUTHENTICITY:\n\n" . $cleanContent;
 
+    global $conn;
+    require_once __DIR__ . "/../config/db.php";
     require_once __DIR__ . "/../config/live_news_fetcher.php";
-    $liveArticles = LiveNewsFetcher::fetchLiveWireNews($cleanContent, 4);
+    $hybrid = LiveNewsFetcher::retrieveHybridEvidence($hintTitle ?: $cleanContent, $conn ?? null, 6);
+    $wikiCtx = $hybrid["wikiContext"] ?? [];
+    $ddgCtx = $hybrid["ddgContext"] ?? [];
+    $liveArticles = $hybrid["topArticles"] ?? [];
+
+    if (!empty($wikiCtx["sources"]) || !empty($ddgCtx["abstract"])) {
+        $refBlock = "\n\nENCYCLOPEDIA REFERENCE CONTEXT (WIKIPEDIA & DUCKDUCKGO):\n";
+        foreach (array_slice($wikiCtx["sources"] ?? [], 0, 3) as $ws) {
+            $refBlock .= "- [" . ($ws["title"] ?? "Wikipedia") . "] " . mb_substr((string)($ws["snippet"] ?? ""), 0, 220) . "\n";
+        }
+        if (!empty($ddgCtx["abstract"])) {
+            $refBlock .= "- [DuckDuckGo] " . mb_substr((string)$ddgCtx["abstract"], 0, 220) . "\n";
+        }
+        $userMessage .= $refBlock;
+    }
+
     if (!empty($liveArticles)) {
         $liveContext = "\n\nCONTEMPORARY LIVE NEWS WIRE DISPATCHES (RETRIEVED " . strtoupper(date("M j, Y")) . "):\n";
         foreach ($liveArticles as $art) {
-            $liveContext .= "- [" . $art["publisher"] . "] " . $art["title"] . " (Date: " . $art["publishedAt"] . ")\n";
+            $liveContext .= "- [" . ($art["publisher"] ?? "Wire") . "] " . ($art["title"] ?? "") . " (Date: " . ($art["publishedAt"] ?? "") . ")\n";
         }
         $userMessage .= $liveContext;
-        logDebug("Injected " . count($liveArticles) . " live wire articles into Gemini prompt for real-time 2026 grounding.");
+        logDebug("Injected " . count($liveArticles) . " live/wiki articles into Gemini prompt for real-time 2026 grounding.");
     }
 
     // Stage 1: Try with google_search grounding tool (skip for 10m if quota cooldown is active)
@@ -571,6 +593,7 @@ PROMPT;
             curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
             curl_setopt($ch, CURLOPT_TIMEOUT, 6);
             curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
 
             $rawResponse = curl_exec($ch);
             $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -625,6 +648,7 @@ PROMPT;
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
         curl_setopt($ch, CURLOPT_TIMEOUT, 7);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
 
         $rawResponse = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -636,7 +660,17 @@ PROMPT;
         if ($httpCode === 200 && !empty($rawResponse)) {
             $parsed = parseGeminiSearchResponse($rawResponse);
             if ($parsed !== null) {
-                $parsed["groundingUsed"] = false;
+                $parsed["groundingUsed"] = !empty($liveArticles);
+                if (count($parsed["sources"]) < 2 && !empty($liveArticles)) {
+                    foreach (array_slice($liveArticles, 0, 3) as $art) {
+                        $parsed["sources"][] = [
+                            "title" => $art["title"] ?? "Retrieved Source",
+                            "url" => $art["url"] ?? "https://news.google.com",
+                            "publisher" => $art["publisher"] ?? "Verified Source",
+                            "isLive" => true
+                        ];
+                    }
+                }
                 logDebug("Successfully verified via direct Gemini ($model)!");
                 return $parsed;
             }
