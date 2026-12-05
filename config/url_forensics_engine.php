@@ -59,6 +59,9 @@ class UrlForensicsEngine {
      */
     public static function analyzeUrl(string $url, ?PDO $conn = null, int $userId = 0): array {
         $url = trim($url);
+        if ($url !== "" && !preg_match('/^https?:\/\//i', $url)) {
+            $url = "https://" . ltrim($url, '/');
+        }
         $parsed = @parse_url($url) ?: [];
         $scheme = strtolower((string)($parsed["scheme"] ?? "http"));
         $httpsSecure = ($scheme === "https");

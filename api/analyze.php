@@ -80,9 +80,16 @@ $contentToVerify = $rawInput;
 $urlForensics = null;
 $urlCrossEvidence = null;
 
-if ($type === "URL" || filter_var($rawInput, FILTER_VALIDATE_URL) || preg_match('/^https?:\/\//i', $rawInput)) {
+$looksLikeUrlInput = preg_match('/^(?:https?:\/\/|www\.)\S+$/i', $rawInput)
+    || preg_match('/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[\/?#]\S*)?$/i', $rawInput);
+
+if ($type === "URL" || filter_var($rawInput, FILTER_VALIDATE_URL) || $looksLikeUrlInput) {
     $type = "URL";
-    $targetUrl = filter_var($rawInput, FILTER_VALIDATE_URL) ? $rawInput : $urlInput;
+    $rawTarget = $urlInput !== "" ? $urlInput : $rawInput;
+    if ($rawTarget !== "" && !preg_match('/^https?:\/\//i', $rawTarget)) {
+        $rawTarget = "https://" . ltrim($rawTarget, '/');
+    }
+    $targetUrl = filter_var($rawTarget, FILTER_VALIDATE_URL) ? $rawTarget : $rawTarget;
     if ($targetUrl) {
         require_once __DIR__ . "/../config/db.php";
         require_once __DIR__ . "/../config/url_forensics_engine.php";

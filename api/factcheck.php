@@ -44,7 +44,7 @@ $input = trim($data["input"] ?? $data["claim"] ?? $data["text"] ?? $data["claim_
 $type = strtoupper(trim($data["type"] ?? $data["format"] ?? ""));
 
 if (empty($type)) {
-    if (isset($data["url"]) || preg_match('/^https?:\/\//i', $input)) {
+    if (isset($data["url"]) || preg_match('/^(?:https?:\/\/|www\.)\S+$/i', $input) || preg_match('/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[\/?#]\S*)?$/i', $input)) {
         $type = "URL";
     } elseif (isset($data["image_data"]) || isset($_FILES["image"])) {
         $type = "IMAGE";
