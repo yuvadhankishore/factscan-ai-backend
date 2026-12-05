@@ -29,9 +29,27 @@ function formatCsvRow(array $fields): string {
 $rows = [];
 if ($conn instanceof PDO) {
     try {
-        $stmt = $conn->prepare("SELECT id, claim_text, verification_result, created_at FROM verification_history WHERE user_id = :uid ORDER BY id DESC LIMIT 200");
+        $stmt = $conn->prepare(
+            "SELECT id, input_type, COALESCE(NULLIF(headline, ''), claim_input) AS claim_text, publisher, is_real, confidence, summary, created_at
+             FROM verification_history
+             WHERE user_id = :uid
+             ORDER BY id DESC
+             LIMIT 200"
+        );
         $stmt->execute([":uid" => $userId]);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $rawRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rawRows as $r) {
+            $verdictLabel = ((int)($r["is_real"] ?? 0) === 1 ? "REAL" : "FAKE") . " (" . (int)($r["confidence"] ?? 0) . "%)";
+            $rows[] = [
+                "id" => (int)$r["id"],
+                "input_type" => $r["input_type"] ?: "TEXT_CLAIM",
+                "claim_text" => $r["claim_text"] ?? "",
+                "publisher" => $r["publisher"] ?? "FactScan AI Engine",
+                "verification_result" => $verdictLabel,
+                "summary" => $r["summary"] ?? "",
+                "created_at" => $r["created_at"] ?? "",
+            ];
+        }
     } catch (Throwable $e) {
         $rows = [];
     }
@@ -39,7 +57,7 @@ if ($conn instanceof PDO) {
 
 if ($format === "json") {
     header("Content-Type: application/json; charset=UTF-8");
-    echo json_encode(["success" => true, "count" => count($rows), "records" => $rows]);
+    echo json_encode(["success" => true, "count" => count($rows), "records" => $rows], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit();
 }
 

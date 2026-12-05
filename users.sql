@@ -171,4 +171,4 @@ CREATE TABLE IF NOT EXISTS `user_radar_preferences` (
 -- Performance index for fast user analytics queries
 CREATE INDEX IF NOT EXISTS `idx_vh_user_created` ON `verification_history` (`user_id`, `created_at`);
 
-COMMIT;
+COMMIT;@@

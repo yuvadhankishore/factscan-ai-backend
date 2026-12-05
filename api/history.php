@@ -68,8 +68,11 @@ try {
         $params = [":uid" => $userId];
 
         if ($searchQuery !== "") {
-            $whereClause .= " AND (v.headline LIKE :search OR v.claim_input LIKE :search OR v.publisher LIKE :search)";
-            $params[":search"] = "%" . $searchQuery . "%";
+            $whereClause .= " AND (v.headline LIKE :search1 OR v.claim_input LIKE :search2 OR v.publisher LIKE :search3)";
+            $likeTerm = "%" . $searchQuery . "%";
+            $params[":search1"] = $likeTerm;
+            $params[":search2"] = $likeTerm;
+            $params[":search3"] = $likeTerm;
         }
 
         if ($verdict === "real") {

@@ -243,9 +243,13 @@ if ($autoSave && $conn) {
                 )
             ");
 
+            $dbInputType = in_array($type, ["URL", "TEXT_CLAIM", "DOCUMENT_UPLOAD"], true)
+                ? $type
+                : "DOCUMENT_UPLOAD";
+
             $stmtInsert->execute([
                 ":user_id" => $userId,
-                ":input_type" => $type,
+                ":input_type" => $dbInputType,
                 ":claim_input" => substr($inputText, 0, 5000),
                 ":headline" => substr($result["headline"], 0, 250),
                 ":publisher" => substr($result["publisher"], 0, 95),
@@ -296,6 +300,10 @@ $confidence = isset($result["confidence"]) ? (int)$result["confidence"] : 92;
 $summary = !empty($result["summary"]) ? $result["summary"] : "Fact verification complete.";
 $keyFindings = is_array($result["keyFindings"] ?? null) ? array_values($result["keyFindings"]) : [];
 $warningSignals = is_array($result["warningSignals"] ?? null) ? array_values($result["warningSignals"]) : [];
+$claimSubject = trim(mb_substr($headline ?: $input, 0, 80));
+$whyThisResult = !empty($result["whyThisResult"])
+    ? $result["whyThisResult"]
+    : ($summary ?: "Verification synthesis complete.");
 
 $verdictJustification = !empty($result["verdictJustification"]) ? $result["verdictJustification"] : (
     $isReal
