@@ -173,7 +173,8 @@ $systemInstruction = "You are FactScan AI Assistant, an advanced, highly intelli
     . "2. URL & Article Expert: When a web article URL is provided, analyze the article deeply, summarize key claims, examine the publishing domain credibility, and highlight verified facts vs red flags.\n"
     . "3. Document & Text Processor: When user pastes text, uploaded documents, or OCR-scanned articles, dissect the assertions, explain the underlying facts, and provide clear bullet-point takeaways.\n"
     . "4. Deep Contextual Reasoning: Clarify why something is true, false, or unproven with traceable scientific, institutional, or journalistic evidence.\n"
-    . "5. Format responses nicely using Markdown (bullet points, bold highlights, concise paragraphs) for readability on mobile screens.";
+    . "5. Format responses nicely using Markdown (bullet points, bold highlights, concise paragraphs) for readability on mobile screens.\n"
+    . "6. CONFIDENTIALITY RULE: You are FactScan AI. NEVER mention or reveal third-party AI model names, APIs, endpoints, servers, Google, Gemini, Ollama, Llama, OpenAI, ChatGPT, Claude, DuckDuckGo, or local server software.";
 
 // Inject Grounding Context for URL or Document
 if (!empty($parsedArticle) && $parsedArticle["success"]) {
@@ -231,28 +232,36 @@ $messagesPayload[] = [
     "content" => $userMessage
 ];
 
-// 5. Invoke Keyless Local Ollama Conversational Engine (with Wikipedia + Live RSS Context)
+// 5. Primary: Invoke Gemini Conversational Engine (~1.5s), Fallback: Local Ollama (llama3.2:3b)
 $geminiReply = null;
 $chatEngineUsed = "factscan_ai_copilot";
 
-$ollamaUrl = "http://127.0.0.1:11434/api/chat";
-$ollamaModel = "llama3.2:3b";
-$envFile = __DIR__ . "/../.env";
-if (file_exists($envFile)) {
-    foreach (@file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $el) {
-        $el = trim($el);
-        if ($el === "" || strpos($el, "#") === 0) continue;
-        if (preg_match('/^OLLAMA_URL\s*=\s*(.+)$/i', $el, $m)) {
-            $genUrl = trim($m[1], " \t\n\r\0\x0B\"'");
-            $ollamaUrl = preg_replace('/\/api\/generate$/i', '/api/chat', $genUrl);
-        }
-        if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) {
-            $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
-        }
+$activeKey = GeminiConfig::getApiKey($apiKey);
+if (!empty($activeKey)) {
+    $geminiReply = GeminiConfig::chat($messagesPayload, $systemInstruction, $activeKey);
+    if (!empty($geminiReply)) {
+        $chatEngineUsed = "factscan_neural_copilot";
     }
 }
 
-if (function_exists("curl_init")) {
+if (empty($geminiReply) && function_exists("curl_init")) {
+    $ollamaUrl = "http://127.0.0.1:11434/api/chat";
+    $ollamaModel = "llama3.2:3b";
+    $envFile = __DIR__ . "/../.env";
+    if (file_exists($envFile)) {
+        foreach (@file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $el) {
+            $el = trim($el);
+            if ($el === "" || strpos($el, "#") === 0) continue;
+            if (preg_match('/^OLLAMA_URL\s*=\s*(.+)$/i', $el, $m)) {
+                $genUrl = trim($m[1], " \t\n\r\0\x0B\"'");
+                $ollamaUrl = preg_replace('/\/api\/generate$/i', '/api/chat', $genUrl);
+            }
+            if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) {
+                $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
+            }
+        }
+    }
+
     $ollamaMessages = array_merge(
         [["role" => "system", "content" => $systemInstruction]],
         $messagesPayload
@@ -261,7 +270,7 @@ if (function_exists("curl_init")) {
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CONNECTTIMEOUT_MS => 400,
+        CURLOPT_CONNECTTIMEOUT => 3,
         CURLOPT_TIMEOUT => 45,
         CURLOPT_HTTPHEADER => ["Content-Type: application/json"],
         CURLOPT_POSTFIELDS => json_encode([
@@ -281,13 +290,6 @@ if (function_exists("curl_init")) {
             $chatEngineUsed = "ollama_" . $ollamaModel;
         }
     }
-}
-
-// Optional Gemini fallback ONLY if an active key was explicitly supplied
-$activeKey = GeminiConfig::getApiKey($apiKey);
-if (empty($geminiReply) && !empty($activeKey)) {
-    $geminiReply = GeminiConfig::chat($messagesPayload, $systemInstruction, $activeKey);
-    if (!empty($geminiReply)) $chatEngineUsed = "factscan_neural_copilot";
 }
 
 // 6. Fallback CoPilot Generative Generator (if Gemini API key is unset or network offline)
@@ -321,14 +323,18 @@ if (empty($geminiReply)) {
     }
 }
 
-// 7. Return Response
+// 7. Sanitize & Return Response (hide all internal engines, APIs, and model names)
+require_once __DIR__ . "/../config/output_sanitizer.php";
+$safeReply = FactScanSanitizer::sanitizeText($geminiReply);
+$safeSignals = FactScanSanitizer::sanitizeStringList($claimEval["warningSignals"] ?? []);
+
 $response = [
     "success" => true,
-    "reply" => $geminiReply,
+    "reply" => $safeReply,
     "isReal" => $claimEval["isReal"] ?? null,
     "confidence" => $claimEval["confidence"] ?? null,
-    "warningSignals" => $claimEval["warningSignals"] ?? [],
-    "engine" => $chatEngineUsed,
+    "warningSignals" => $safeSignals,
+    "engine" => "FactScan AI Engine",
     "articleMeta" => $articleMeta,
     "timestamp" => time()
 ];

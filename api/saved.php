@@ -207,8 +207,8 @@ try {
             ]);
         }
 
-        $stmtDel = $conn->prepare("DELETE FROM saved_verifications WHERE user_id = :uid AND (verification_id = :vid OR id = :vid)");
-        $stmtDel->execute([":uid" => $userId, ":vid" => $verificationId]);
+        $stmtDel = $conn->prepare("DELETE FROM saved_verifications WHERE user_id = :uid AND (verification_id = :vid1 OR id = :vid2)");
+        $stmtDel->execute([":uid" => $userId, ":vid1" => $verificationId, ":vid2" => $verificationId]);
 
         if ($stmtDel->rowCount() > 0) {
             sendResponse(200, [

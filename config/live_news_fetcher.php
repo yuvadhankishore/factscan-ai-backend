@@ -66,10 +66,11 @@ class LiveNewsFetcher {
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_FOLLOWLOCATION => true,
                 CURLOPT_ENCODING => "",
-                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                CURLOPT_TIMEOUT => 3,
-                CURLOPT_CONNECTTIMEOUT => 1,
+                CURLOPT_USERAGENT => "FactScanAI/1.0",
+                CURLOPT_TIMEOUT => 4,
+                CURLOPT_CONNECTTIMEOUT => 2,
                 CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => false,
                 CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4
             ]);
             curl_multi_add_handle($mh, $ch);
@@ -127,10 +128,11 @@ class LiveNewsFetcher {
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_ENCODING => "",
-            CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            CURLOPT_TIMEOUT => 2,
-            CURLOPT_CONNECTTIMEOUT => 1,
+            CURLOPT_USERAGENT => "FactScanAI/1.0",
+            CURLOPT_TIMEOUT => 4,
+            CURLOPT_CONNECTTIMEOUT => 2,
             CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4
         ]);
         $xmlString = curl_exec($ch);
@@ -338,8 +340,20 @@ class LiveNewsFetcher {
         $liveRssArticles = self::fetchMultiEditionRss($claim, 5);
         $worldFacts = self::searchWorldFacts($claim, $conn, 3);
         $wikiContext = self::fetchWikipediaContext($claim);
+        $ddgContext = self::fetchDuckDuckGoInstantAnswer($claim);
 
         $candidates = array_merge($indexedArticles, $liveRssArticles, $worldFacts);
+        if (!empty($ddgContext['sources'])) {
+            foreach ($ddgContext['sources'] as $ds) {
+                $candidates[] = $ds + [
+                    "summary" => $ds['snippet'] ?? "",
+                    "source_tier" => "WORLD_FACT",
+                    "region" => "GLOBAL",
+                    "publishedAt" => "Reference Knowledge",
+                    "origin" => "KNOWLEDGE_INDEX"
+                ];
+            }
+        }
         if (!empty($wikiContext['sources'])) {
             foreach ($wikiContext['sources'] as $ws) {
                 $candidates[] = $ws + [
@@ -478,6 +492,7 @@ class LiveNewsFetcher {
             "factCheckerDebunkMatches" => $factCheckerDebunkMatches,
             "worldFactBestOverlap" => round($worldFactBestOverlap, 3),
             "wikiContext" => $wikiContext,
+            "ddgContext" => $ddgContext,
             "bestMatchScore" => round($bestMatchScore, 3),
             "suggestedVerdict" => $suggestedVerdict,
             "corroborationSummary" => $corroborationSummary
@@ -654,14 +669,45 @@ class LiveNewsFetcher {
             $ch = curl_init($url);
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_TIMEOUT => 4,
-                CURLOPT_CONNECTTIMEOUT => 2,
-                CURLOPT_USERAGENT => "FactScanAI/1.0 (local verification)",
-                CURLOPT_SSL_VERIFYPEER => false
+                CURLOPT_TIMEOUT => 5,
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => false
             ]);
             $rawJson = @curl_exec($ch);
             $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             @curl_close($ch);
+
+            // Also look up core entity if multi-word claim query didn't start with full context (e.g. "dhoni tennis player" -> "dhoni")
+            $kwTokens = self::tokenizeForJaccard($keywords);
+            $decodedFirst = $rawJson ? @json_decode($rawJson, true) : null;
+            if ((empty($decodedFirst["query"]["search"]) || count($kwTokens) >= 2) && !empty($kwTokens[0])) {
+                $entityUrl = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" . urlencode($kwTokens[0]) . "&utf8=1&format=json&srlimit=2";
+                $chE = curl_init($entityUrl);
+                curl_setopt_array($chE, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_TIMEOUT => 4,
+                    CURLOPT_CONNECTTIMEOUT => 2,
+                    CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
+                    CURLOPT_SSL_VERIFYPEER => false,
+                    CURLOPT_SSL_VERIFYHOST => false
+                ]);
+                $entJson = @curl_exec($chE);
+                $entCode = curl_getinfo($chE, CURLINFO_HTTP_CODE);
+                @curl_close($chE);
+                if ($entCode === 200 && $entJson) {
+                    $entData = @json_decode($entJson, true);
+                    if (!empty($entData["query"]["search"])) {
+                        $origItems = $decodedFirst["query"]["search"] ?? [];
+                        $mergedItems = array_merge($entData["query"]["search"], $origItems);
+                        $decodedFirst["query"]["search"] = array_slice($mergedItems, 0, 3);
+                        $rawJson = json_encode($decodedFirst);
+                        $code = 200;
+                    }
+                }
+            }
+
             if ($code === 200 && $rawJson) {
                 @file_put_contents($cacheFile, $rawJson);
             } else {
@@ -720,8 +766,71 @@ class LiveNewsFetcher {
             "matched" => $matched,
             "isMythOrHoax" => $isMythOrHoax,
             "overlap" => round($bestOverlap, 3),
-            "sources" => array_slice($sources, 0, 2),
+            "sources" => array_slice($sources, 0, 3),
             "summary" => $summary
         ];
+    }
+
+    /**
+     * Keyless DuckDuckGo Instant Answer API (Windows XAMPP SSL-safe + User-Agent).
+     */
+    public static function fetchDuckDuckGoInstantAnswer(string $claim): array {
+        $keywords = self::extractSearchKeywords($claim);
+        if ($keywords === '') {
+            return ["sources" => [], "abstract" => ""];
+        }
+        $tokens = self::tokenizeForJaccard($keywords);
+        $queries = array_values(array_unique(array_filter([$keywords, $tokens[0] ?? ''])));
+        $sources = [];
+        $abstractSummary = "";
+
+        foreach ($queries as $q) {
+            $url = "https://api.duckduckgo.com/?q=" . urlencode($q) . "&format=json&no_html=1&skip_disambig=1";
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_TIMEOUT => 4,
+                CURLOPT_CONNECTTIMEOUT => 2,
+                CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => false
+            ]);
+            $raw = @curl_exec($ch);
+            $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            @curl_close($ch);
+            if ($code >= 200 && $code < 400 && $raw) {
+                $d = @json_decode($raw, true);
+                $abs = trim((string)($d["AbstractText"] ?? $d["Answer"] ?? ""));
+                $heading = trim((string)($d["Heading"] ?? $q));
+                $absUrl = trim((string)($d["AbstractURL"] ?? "https://duckduckgo.com/?q=" . urlencode($q)));
+                if ($abs !== "") {
+                    $abstractSummary = $abs;
+                    $sources[] = [
+                        "title" => "Knowledge Reference: " . $heading,
+                        "snippet" => mb_substr($abs, 0, 260),
+                        "url" => $absUrl,
+                        "publisher" => "FactScan Knowledge Index",
+                        "isLive" => true
+                    ];
+                    break;
+                }
+                if (!empty($d["RelatedTopics"][0]["Text"])) {
+                    $rt = trim((string)$d["RelatedTopics"][0]["Text"]);
+                    $rtUrl = trim((string)($d["RelatedTopics"][0]["FirstURL"] ?? $absUrl));
+                    $sources[] = [
+                        "title" => "Knowledge Reference: " . $heading,
+                        "snippet" => mb_substr($rt, 0, 240),
+                        "url" => $rtUrl,
+                        "publisher" => "FactScan Knowledge Index",
+                        "isLive" => true
+                    ];
+                    $abstractSummary = $rt;
+                    break;
+                }
+            }
+        }
+
+        return ["sources" => $sources, "abstract" => $abstractSummary];
     }
 }

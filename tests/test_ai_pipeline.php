@@ -22,3 +22,4 @@ assert(($health["success"] ?? false) === true);
 assert(!empty($health["active_models"]));
 echo "Primary Model: " . ($health["active_models"][0] ?? "unknown") . "\n";
 echo "PASSED: Live AI pipeline verified.\n";
+

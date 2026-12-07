@@ -14,13 +14,13 @@ class PythonAiBridge {
      *   2. Direct CLI execution (python ml/predict.py)
      *   3. Returns null if Python is unavailable
      */
-    public static function predict(string $text): ?array {
+    public static function predict(string $text, bool $allowSlowCli = false): ?array {
         $text = trim($text);
         if ($text === "") {
             return null;
         }
 
-        // Attempt 1: Call Python Microservice via cURL with retries
+        // Attempt 1: Call Python Microservice via cURL with fast timeout
         for ($i = 0; $i < self::MAX_RETRIES; $i++) {
             $serviceResult = self::callMicroservice($text);
             if ($serviceResult !== null) {
@@ -29,10 +29,12 @@ class PythonAiBridge {
             usleep(50000); // 50ms before retry
         }
 
-        // Attempt 2: Direct CLI Execution
-        $cliResult = self::callCli($text);
-        if ($cliResult !== null) {
-            return $cliResult;
+        // Attempt 2: Direct CLI Execution (only if explicitly enabled; otherwise let PHP FactCheckEngine evaluate in <5ms)
+        if ($allowSlowCli) {
+            $cliResult = self::callCli($text);
+            if ($cliResult !== null) {
+                return $cliResult;
+            }
         }
 
         return null;

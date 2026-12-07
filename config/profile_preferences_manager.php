@@ -11,6 +11,13 @@ class ProfilePreferencesManager {
     private static array $memoryRadarCache = [];
 
     public static function normalizeDomain(string $raw): string {
+        if (!function_exists('normalizeUrlForDomain')) {
+            require_once __DIR__ . "/url_helper.php";
+        }
+        $normalized = normalizeUrlForDomain($raw);
+        if ($normalized !== null) {
+            return $normalized;
+        }
         $clean = trim(mb_strtolower($raw, 'UTF-8'));
         $clean = preg_replace('/^https?:\/\//i', '', $clean);
         $clean = preg_replace('/^www\./i', '', $clean);

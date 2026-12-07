@@ -7,7 +7,34 @@
 
 class UrlHelper {
 
+    public static function normalizeUrlForDomain(string $url): ?string {
+        $url = trim($url);
+        if ($url === '') {
+            return null;
+        }
+
+        // 1. Add 'http://' if the user pasted a link without a protocol (e.g. "thehindu.com/news")
+        // Otherwise PHP's parse_url() will fail to find the host!
+        if (!preg_match('#^https?://#i', $url)) {
+            $url = 'http://' . ltrim($url, '/');
+        }
+
+        // 2. Extract just the host (removes http://, https://, and the /article path)
+        $host = parse_url($url, PHP_URL_HOST);
+        if (!$host) {
+            return null;
+        }
+
+        // 3. Strip 'www.' and lowercase so it matches your database
+        return strtolower(preg_replace('/^www\./i', '', $host));
+    }
+
     public static function fetchAndParseArticleUrl(string $url): array {
+        $url = trim($url);
+        if ($url !== '' && !preg_match('#^https?://#i', $url)) {
+            $url = 'https://' . ltrim($url, '/');
+        }
+
         if (!filter_var($url, FILTER_VALIDATE_URL) || !preg_match('/^https?:\/\//i', $url)) {
             return [
                 "success" => false,
@@ -16,8 +43,7 @@ class UrlHelper {
         }
 
         $parsedUrl = parse_url($url);
-        $host = $parsedUrl['host'] ?? '';
-        $cleanHost = preg_replace('/^www\./i', '', $host);
+        $cleanHost = self::normalizeUrlForDomain($url) ?? strtolower(preg_replace('/^www\./i', '', $parsedUrl['host'] ?? ''));
         $path = $parsedUrl['path'] ?? '';
 
         // Derive fallback title from URL slug if available
@@ -167,6 +193,12 @@ class UrlHelper {
             "bodyText" => $bodyText,
             "metaDescription" => $metaDesc
         ];
+    }
+}
+
+if (!function_exists("normalizeUrlForDomain")) {
+    function normalizeUrlForDomain(string $url): ?string {
+        return UrlHelper::normalizeUrlForDomain($url);
     }
 }
 

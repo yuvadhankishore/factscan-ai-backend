@@ -2,6 +2,7 @@
 // FactScan AI - Embedded Machine Learning & Document Verification Engine
 
 require_once __DIR__ . "/../config/ai_bridge.php";
+require_once __DIR__ . "/../config/url_helper.php";
 
 class FactCheckEngine {
     private static ?array $model = null;
@@ -77,8 +78,7 @@ class FactCheckEngine {
         $tokens = self::tokenize($textClean);
 
         // 1. Authoritative, Satirical & User Watchlist Domain Scoring
-        $host = $sourceUrl ? strtolower(parse_url($sourceUrl, PHP_URL_HOST) ?: "") : "";
-        $host = preg_replace('/^www\./i', '', $host);
+        $host = $sourceUrl ? (normalizeUrlForDomain($sourceUrl) ?? "") : "";
 
         $reputableDomains = [
             "reuters.com", "apnews.com", "bbc.com", "bbc.co.uk", "who.int", "nasa.gov",

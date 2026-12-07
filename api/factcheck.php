@@ -44,7 +44,7 @@ $input = trim($data["input"] ?? $data["claim"] ?? $data["text"] ?? $data["claim_
 $type = strtoupper(trim($data["type"] ?? $data["format"] ?? ""));
 
 if (empty($type)) {
-    if (isset($data["url"]) || preg_match('/^https?:\/\//i', $input)) {
+    if (isset($data["url"]) || preg_match('/^(?:https?:\/\/|www\.)\S+$/i', $input) || preg_match('/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[\/?#]\S*)?$/i', $input)) {
         $type = "URL";
     } elseif (isset($data["image_data"]) || isset($_FILES["image"])) {
         $type = "IMAGE";
@@ -186,12 +186,16 @@ if (empty($apiKey) && $conn) {
 // When type is URL: Fetch webpage, extract core content & strip boilerplate
 $parsedArticle = null;
 if ($type === "URL") {
-    $parsedArticle = fetchAndParseArticleUrl($input);
+    $trimmedInput = trim($input);
+    $normalizedUrlInput = (!preg_match('#^https?://#i', $trimmedInput) && $trimmedInput !== "")
+        ? ("https://" . ltrim($trimmedInput, '/'))
+        : $trimmedInput;
+    $input = $normalizedUrlInput;
+    $parsedArticle = fetchAndParseArticleUrl($normalizedUrlInput);
     if (!$parsedArticle["success"]) {
         // Graceful domain-level fallback: Extract host and URL slug so AI can still verify the claim topic
-        $host = parse_url($input, PHP_URL_HOST) ?: "Web Source";
-        $cleanHost = preg_replace('/^www\./i', '', $host);
-        $path = parse_url($input, PHP_URL_PATH) ?: "";
+        $cleanHost = normalizeUrlForDomain($normalizedUrlInput) ?? "Web Source";
+        $path = parse_url($normalizedUrlInput, PHP_URL_PATH) ?: "";
         $slug = ucwords(trim(preg_replace('/[-_]+/', ' ', basename($path))));
         $derivedTitle = (!empty($slug) && strlen($slug) > 5) ? $slug : "Article from $cleanHost";
 
@@ -200,7 +204,7 @@ if ($type === "URL") {
             "title" => $derivedTitle,
             "publisher" => $cleanHost,
             "domain" => $cleanHost,
-            "url" => $input,
+            "url" => $normalizedUrlInput,
             "bodyText" => "Subject derived from URL: {$derivedTitle}. Published on {$cleanHost}. Note: Direct scraping encountered access protection ({$parsedArticle['message']}); evaluating domain authenticity and claim context.",
             "metaDescription" => "Article published on {$cleanHost}",
             "isRestricted" => true
@@ -243,9 +247,13 @@ if ($autoSave && $conn) {
                 )
             ");
 
+            $dbInputType = in_array($type, ["URL", "TEXT_CLAIM", "DOCUMENT_UPLOAD"], true)
+                ? $type
+                : "DOCUMENT_UPLOAD";
+
             $stmtInsert->execute([
                 ":user_id" => $userId,
-                ":input_type" => $type,
+                ":input_type" => $dbInputType,
                 ":claim_input" => substr($inputText, 0, 5000),
                 ":headline" => substr($result["headline"], 0, 250),
                 ":publisher" => substr($result["publisher"], 0, 95),
@@ -296,6 +304,10 @@ $confidence = isset($result["confidence"]) ? (int)$result["confidence"] : 92;
 $summary = !empty($result["summary"]) ? $result["summary"] : "Fact verification complete.";
 $keyFindings = is_array($result["keyFindings"] ?? null) ? array_values($result["keyFindings"]) : [];
 $warningSignals = is_array($result["warningSignals"] ?? null) ? array_values($result["warningSignals"]) : [];
+$claimSubject = trim(mb_substr($headline ?: $input, 0, 80));
+$whyThisResult = !empty($result["whyThisResult"])
+    ? $result["whyThisResult"]
+    : ($summary ?: "Verification synthesis complete.");
 
 $verdictJustification = !empty($result["verdictJustification"]) ? $result["verdictJustification"] : (
     $isReal

@@ -33,8 +33,10 @@ try {
     }
 
     if ($search !== "") {
-        $sql .= " AND (name LIKE :search OR description LIKE :search)";
-        $params[":search"] = "%" . $search . "%";
+        $sql .= " AND (name LIKE :search1 OR description LIKE :search2)";
+        $likeSearch = "%" . $search . "%";
+        $params[":search1"] = $likeSearch;
+        $params[":search2"] = $likeSearch;
     }
 
     $sql .= " ORDER BY trust_rating DESC, name ASC";

@@ -181,7 +181,8 @@ class GlobalFeedSync {
                 CURLOPT_TIMEOUT => 6,
                 CURLOPT_ENCODING => "",
                 CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_USERAGENT => "Mozilla/5.0 (compatible; FactScanAI-GlobalHarvester/2.0)"
+                CURLOPT_SSL_VERIFYHOST => false,
+                CURLOPT_USERAGENT => "FactScanAI/1.0 (GlobalRSSHarvester)"
             ]);
             curl_multi_add_handle($mh, $ch);
             $handles[$idx] = $ch;
