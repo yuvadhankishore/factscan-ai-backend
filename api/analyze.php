@@ -92,13 +92,14 @@ if ($type === "URL" || filter_var($rawInput, FILTER_VALIDATE_URL) || $looksLikeU
     $targetUrl = filter_var($rawTarget, FILTER_VALIDATE_URL) ? $rawTarget : $rawTarget;
     if ($targetUrl) {
         require_once __DIR__ . "/../config/db.php";
+        require_once __DIR__ . "/../config/url_helper.php";
         require_once __DIR__ . "/../config/url_forensics_engine.php";
         require_once __DIR__ . "/../config/live_news_fetcher.php";
 
         $urlForensics = UrlForensicsEngine::analyzeUrl($targetUrl, $conn ?? null, max(0, $reqUserId));
         $contentToVerify = $urlForensics["verification_text"];
         $extractedHeadline = $urlForensics["headline"];
-        $extractedPublisher = $urlForensics["publisher"] ?: $urlForensics["domain"];
+        $extractedPublisher = $urlForensics["publisher"] ?: ($urlForensics["domain"] ?: (normalizeUrlForDomain($targetUrl) ?? ""));
 
         // Cross-check extracted headline or clean URL slug against global RSS & fact-checks immediately
         $rssLookupQuery = ($urlForensics["headline"] !== "" && $urlForensics["scrape_status"] === "SCRAPED_OK")
@@ -565,8 +566,9 @@ $spreadMeta = ViralClusterTracker::trackClaimSpread($headline ?: $rawInput, $ver
 ViralClusterTracker::recordSpikeAlertIfNeeded($headline ?: $rawInput, $verdict, $spreadMeta["viralSpreadCount"] ?? 1, $conn ?? null);
 
 $userIdHeader = (int)($_SERVER["HTTP_X_USER_ID"] ?? 1);
-$userDomainTrust = ($type === "URL" || filter_var($rawInput, FILTER_VALIDATE_URL))
-    ? ProfilePreferencesManager::checkDomainStatus(max(1, $userIdHeader), $rawInput, $conn ?? null)
+$domainCheckTarget = !empty($targetUrl) ? $targetUrl : $rawInput;
+$userDomainTrust = ($type === "URL" || filter_var($domainCheckTarget, FILTER_VALIDATE_URL))
+    ? ProfilePreferencesManager::checkDomainStatus(max(1, $userIdHeader), $domainCheckTarget, $conn ?? null)
     : "NEUTRAL";
 
 $responsePayload = [

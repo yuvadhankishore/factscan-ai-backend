@@ -186,12 +186,16 @@ if (empty($apiKey) && $conn) {
 // When type is URL: Fetch webpage, extract core content & strip boilerplate
 $parsedArticle = null;
 if ($type === "URL") {
-    $parsedArticle = fetchAndParseArticleUrl($input);
+    $trimmedInput = trim($input);
+    $normalizedUrlInput = (!preg_match('#^https?://#i', $trimmedInput) && $trimmedInput !== "")
+        ? ("https://" . ltrim($trimmedInput, '/'))
+        : $trimmedInput;
+    $input = $normalizedUrlInput;
+    $parsedArticle = fetchAndParseArticleUrl($normalizedUrlInput);
     if (!$parsedArticle["success"]) {
         // Graceful domain-level fallback: Extract host and URL slug so AI can still verify the claim topic
-        $host = parse_url($input, PHP_URL_HOST) ?: "Web Source";
-        $cleanHost = preg_replace('/^www\./i', '', $host);
-        $path = parse_url($input, PHP_URL_PATH) ?: "";
+        $cleanHost = normalizeUrlForDomain($normalizedUrlInput) ?? "Web Source";
+        $path = parse_url($normalizedUrlInput, PHP_URL_PATH) ?: "";
         $slug = ucwords(trim(preg_replace('/[-_]+/', ' ', basename($path))));
         $derivedTitle = (!empty($slug) && strlen($slug) > 5) ? $slug : "Article from $cleanHost";
 
@@ -200,7 +204,7 @@ if ($type === "URL") {
             "title" => $derivedTitle,
             "publisher" => $cleanHost,
             "domain" => $cleanHost,
-            "url" => $input,
+            "url" => $normalizedUrlInput,
             "bodyText" => "Subject derived from URL: {$derivedTitle}. Published on {$cleanHost}. Note: Direct scraping encountered access protection ({$parsedArticle['message']}); evaluating domain authenticity and claim context.",
             "metaDescription" => "Article published on {$cleanHost}",
             "isRestricted" => true
