@@ -7,6 +7,8 @@
  * Layer 4: Headline vs Body Consistency (Clickbait Risk)
  */
 
+require_once __DIR__ . "/url_helper.php";
+
 class UrlForensicsEngine {
 
     private static function getTrustedDomains(): array {
@@ -58,15 +60,18 @@ class UrlForensicsEngine {
      * Full 4-layer inspection for any submitted URL.
      */
     public static function analyzeUrl(string $url, ?PDO $conn = null, int $userId = 0): array {
-        $url = trim($url);
+        $rawInputUrl = trim($url);
+        $host = normalizeUrlForDomain($rawInputUrl) ?? "";
+        $url = $rawInputUrl;
         if ($url !== "" && !preg_match('/^https?:\/\//i', $url)) {
             $url = "https://" . ltrim($url, '/');
         }
         $parsed = @parse_url($url) ?: [];
         $scheme = strtolower((string)($parsed["scheme"] ?? "http"));
         $httpsSecure = ($scheme === "https");
-        $rawHost = strtolower((string)($parsed["host"] ?? ""));
-        $host = preg_replace('/^www\./i', '', $rawHost);
+        if ($host === "" && !empty($parsed["host"])) {
+            $host = strtolower(preg_replace('/^www\./i', '', (string)$parsed["host"]));
+        }
         $rootDomain = self::extractRootDomain($host);
 
         // Layer 1 & 2: Resilient Article Scrape with Anti-Bot Protection
@@ -364,7 +369,11 @@ class UrlForensicsEngine {
     }
 
     public static function extractSlugKeywords(string $url): string {
-        $path = (string)(@parse_url($url, PHP_URL_PATH) ?: "");
+        $normalized = trim($url);
+        if ($normalized !== "" && !preg_match('#^https?://#i', $normalized)) {
+            $normalized = "http://" . ltrim($normalized, '/');
+        }
+        $path = (string)(@parse_url($normalized, PHP_URL_PATH) ?: "");
         if ($path === "" || $path === "/") {
             return "";
         }
