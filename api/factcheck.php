@@ -31,7 +31,20 @@ require_once __DIR__ . "/../config/gemini.php";
 require_once __DIR__ . "/../config/ai_bridge.php";
 require_once __DIR__ . "/../config/ai_agent_orchestrator.php";
 require_once __DIR__ . "/../config/url_helper.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
+
+if (ob_get_level() > 0) {
+    @ob_clean();
+}
+
+function factcheckJsonExit(int $status, array $payload): void {
+    if (ob_get_level() > 0) {
+        @ob_clean();
+    }
+    http_response_code($status);
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
 
 // 1. Parse Request Payload
 $rawInput = file_get_contents("php://input");
@@ -62,10 +75,67 @@ if (!in_array($type, $validTypes)) {
 // Extract base64 multimodal media payload (image, document, or audio)
 $base64Media = $data["image_data"] ?? $data["base64_media"] ?? $data["media_data"] ?? $data["audio_data"] ?? null;
 $mimeType = $data["mime_type"] ?? $data["media_type"] ?? null;
+$userPrompt = $input;
+$docNeedsMultimodalPdf = false;
+
+$resolveUploadError = function(int $errCode): string {
+    switch ($errCode) {
+        case UPLOAD_ERR_INI_SIZE:
+        case UPLOAD_ERR_FORM_SIZE:
+            return "Uploaded file exceeds the maximum allowed size limit (" . ini_get("upload_max_filesize") . ").";
+        case UPLOAD_ERR_PARTIAL:
+            return "File upload was interrupted before completion. Please try again.";
+        default:
+            return "File upload failed (error code {$errCode}).";
+    }
+};
+
+foreach (["file", "document", "image", "audio"] as $uploadField) {
+    if (isset($_FILES[$uploadField]) && $_FILES[$uploadField]["error"] !== UPLOAD_ERR_OK && $_FILES[$uploadField]["error"] !== UPLOAD_ERR_NO_FILE) {
+        factcheckJsonExit(400, ["success" => false, "message" => $resolveUploadError((int)$_FILES[$uploadField]["error"])]);
+    }
+}
+
+$ingestUploadedDocument = function(string $tmpPath, string $fileName) use (
+    $userPrompt,
+    &$type,
+    &$input,
+    &$base64Media,
+    &$mimeType,
+    &$docNeedsMultimodalPdf
+): void {
+    $type = "DOCUMENT_UPLOAD";
+    $docDetails = FactCheckEngine::extractDocumentDetails($tmpPath, $fileName);
+    if ($docDetails["success"]) {
+        $input = ($userPrompt !== "")
+            ? ($docDetails["text"] . "\n\n[User Context / Question: {$userPrompt}]")
+            : $docDetails["text"];
+        return;
+    }
+
+    if ($docDetails["isPdf"]) {
+        $fSize = @filesize($tmpPath) ?: 0;
+        if ($fSize <= 0 || $fSize > (10 * 1024 * 1024)) {
+            factcheckJsonExit(400, ["success" => false, "message" => "PDF document exceeds the 10 MB limit or is empty."]);
+        }
+        $base64Media = base64_encode(file_get_contents($tmpPath));
+        $mimeType = "application/pdf";
+        $docNeedsMultimodalPdf = true;
+        $input = ($userPrompt !== "")
+            ? "[PDF Document Uploaded for Multimodal Fact-Checking: {$fileName}]\n\n[User Context / Question: {$userPrompt}]"
+            : "[PDF Document Uploaded for Multimodal Fact-Checking: {$fileName}]";
+        return;
+    }
+
+    factcheckJsonExit(422, [
+        "success" => false,
+        "message" => $docDetails["message"] ?: "Could not extract readable text from uploaded document '{$fileName}'."
+    ]);
+};
 
 // Support multipart file uploads for DOCUMENT_UPLOAD, IMAGE, and AUDIO
 if (isset($_FILES["file"]) && $_FILES["file"]["error"] === UPLOAD_ERR_OK) {
-    $fName = $_FILES["file"]["name"] ?? "";
+    $fName = $_FILES["file"]["name"] ?? "uploaded_file";
     $fTmp = $_FILES["file"]["tmp_name"];
     if (preg_match('/\.(jpg|jpeg|png|webp)$/i', $fName)) {
         $type = "IMAGE";
@@ -78,25 +148,28 @@ if (isset($_FILES["file"]) && $_FILES["file"]["error"] === UPLOAD_ERR_OK) {
         $mimeType = mime_content_type($fTmp) ?: "audio/mpeg";
         if (empty($input)) $input = "[Audio recording: $fName]";
     } else {
-        $extractedDoc = FactCheckEngine::extractTextFromDocument($fTmp, $fName);
-        if (!empty($extractedDoc)) $input = $extractedDoc;
+        $ingestUploadedDocument($fTmp, $fName);
     }
 } elseif (isset($_FILES["image"]) && $_FILES["image"]["error"] === UPLOAD_ERR_OK) {
     $type = "IMAGE";
     $base64Media = base64_encode(file_get_contents($_FILES["image"]["tmp_name"]));
     $mimeType = mime_content_type($_FILES["image"]["tmp_name"]) ?: "image/jpeg";
     if (empty($input)) $input = "[Uploaded News Screenshot / Photo]";
-} elseif (empty($input) && isset($_FILES["document"]) && $_FILES["document"]["error"] === UPLOAD_ERR_OK) {
-    $input = FactCheckEngine::extractTextFromDocument($_FILES["document"]["tmp_name"], $_FILES["document"]["name"] ?? "");
+} elseif (isset($_FILES["audio"]) && $_FILES["audio"]["error"] === UPLOAD_ERR_OK) {
+    $aName = $_FILES["audio"]["name"] ?? "audio_clip";
+    $type = "AUDIO";
+    $base64Media = base64_encode(file_get_contents($_FILES["audio"]["tmp_name"]));
+    $mimeType = mime_content_type($_FILES["audio"]["tmp_name"]) ?: "audio/mpeg";
+    if (empty($input)) $input = "[Audio recording: $aName]";
+} elseif (isset($_FILES["document"]) && $_FILES["document"]["error"] === UPLOAD_ERR_OK) {
+    $ingestUploadedDocument($_FILES["document"]["tmp_name"], $_FILES["document"]["name"] ?? "document");
 }
 
 if ($input === "" && empty($base64Media)) {
-    http_response_code(400);
-    echo json_encode([
+    factcheckJsonExit(400, [
         "success" => false,
         "message" => "Input claim, URL, document, or media content is required for analysis"
     ]);
-    exit;
 }
 
 // Resolve user identity if authenticated
@@ -225,6 +298,13 @@ $result = AiAgentOrchestrator::verifyClaim(
 $analysisEngine = $result["engine"] ?? "ai_agent_orchestrator";
 $rawGemini = $analysisEngine;
 
+if ($docNeedsMultimodalPdf && empty($result["isMultimodalVerified"]) && stripos((string)$analysisEngine, "gemini") === false) {
+    factcheckJsonExit(422, [
+        "success" => false,
+        "message" => "This PDF has no selectable text layer (it appears scanned or custom-encoded), and cloud multimodal PDF reading is unavailable right now. Upload a screenshot/image of the page or paste the article text."
+    ]);
+}
+
 // 3. Database Persistence (History & Analytics)
 $newVerificationId = null;
 if ($autoSave && $conn) {
@@ -254,9 +334,9 @@ if ($autoSave && $conn) {
             $stmtInsert->execute([
                 ":user_id" => $userId,
                 ":input_type" => $dbInputType,
-                ":claim_input" => substr($inputText, 0, 5000),
-                ":headline" => substr($result["headline"], 0, 250),
-                ":publisher" => substr($result["publisher"], 0, 95),
+                ":claim_input" => mb_substr($inputText, 0, 5000, "UTF-8"),
+                ":headline" => mb_substr((string)$result["headline"], 0, 250, "UTF-8"),
+                ":publisher" => mb_substr((string)$result["publisher"], 0, 95, "UTF-8"),
                 ":is_real" => $result["isReal"] ? 1 : 0,
                 ":confidence" => $result["confidence"],
                 ":summary" => $result["summary"],
@@ -266,6 +346,9 @@ if ($autoSave && $conn) {
             ]);
 
             $newVerificationId = (int)$conn->lastInsertId();
+            $paCacheDir = dirname(__DIR__) . "/storage/cache";
+            @unlink($paCacheDir . "/personal_analysis_{$userId}_week.json");
+            @unlink($paCacheDir . "/personal_analysis_{$userId}_month.json");
         }
     } catch (PDOException $e) {
         error_log("Failed to persist verification result: " . $e->getMessage());
@@ -295,8 +378,11 @@ if (!empty($result["verifiedSources"]) && is_array($result["verifiedSources"])) 
     }
 }
 
+if (ob_get_level() > 0) {
+    @ob_clean();
+}
 http_response_code(200);
-$headline = !empty($result["headline"]) ? $result["headline"] : (strlen($input) > 65 ? substr($input, 0, 62) . "..." : $input);
+$headline = !empty($result["headline"]) ? $result["headline"] : (mb_strlen($input, "UTF-8") > 65 ? mb_substr($input, 0, 62, "UTF-8") . "..." : $input);
 $publisher = !empty($result["publisher"]) ? $result["publisher"] : ($type === "URL" ? "Web Article Verification" : "FactScan AI Intelligence");
 $isReal = isset($result["isReal"]) ? (bool)$result["isReal"] : true;
 $verdict = !empty($result["verdict"]) ? $result["verdict"] : ($isReal ? "REAL" : "FAKE");

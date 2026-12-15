@@ -11,7 +11,7 @@ class PythonAiBridge {
      * Predict claim authenticity using Python ML
      * Priority:
      *   1. Local Python HTTP Microservice (http://127.0.0.1:5000/predict)
-     *   2. Direct CLI execution (python ml/predict.py)
+     *   2. Direct CLI execution (python "python file/predict.py")
      *   3. Returns null if Python is unavailable
      */
     public static function predict(string $text, bool $allowSlowCli = false): ?array {
@@ -63,17 +63,17 @@ class PythonAiBridge {
     }
 
     private static function callCli(string $text): ?array {
-        $scriptPath = realpath(__DIR__ . "/../ml/predict.py");
+        $scriptPath = realpath(__DIR__ . "/../python file/predict.py");
         if (!$scriptPath || !file_exists($scriptPath)) {
             return null;
         }
 
-        // Detect python executable (prefer project .venv or ml/venv if available)
+        // Detect python executable (prefer project .venv or python file/venv if available)
         $venvCandidates = [
             realpath(__DIR__ . "/../.venv/Scripts/python.exe"),
-            realpath(__DIR__ . "/../ml/venv/Scripts/python.exe"),
+            realpath(__DIR__ . "/../python file/venv/Scripts/python.exe"),
             realpath(__DIR__ . "/../.venv/bin/python"),
-            realpath(__DIR__ . "/../ml/venv/bin/python"),
+            realpath(__DIR__ . "/../python file/venv/bin/python"),
         ];
         $pythonCmd = "python";
         foreach ($venvCandidates as $cand) {

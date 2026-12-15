@@ -4,7 +4,7 @@
  * Measures live analysis latency, engine throughput, and disk cache speedups.
  */
 
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 echo "========================================================\n";
 echo "   FactScan AI - Speed & Performance Benchmark\n";

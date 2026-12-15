@@ -7,7 +7,7 @@
 require_once __DIR__ . "/../config/url_helper.php";
 require_once __DIR__ . "/../config/profile_preferences_manager.php";
 require_once __DIR__ . "/../config/url_forensics_engine.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 $passed = 0;
 $failed = 0;

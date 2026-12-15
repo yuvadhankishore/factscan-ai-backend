@@ -15,11 +15,18 @@ if ($_SERVER["REQUEST_METHOD"] === "OPTIONS") {
     exit;
 }
 
+require_once __DIR__ . "/../config/db.php";
+require_once __DIR__ . "/../config/history_persistence.php";
 require_once __DIR__ . "/../config/multi_source_bridge.php";
 require_once __DIR__ . "/../config/ai_bridge.php";
 
 $rawInput = file_get_contents("php://input");
 $data = json_decode($rawInput, true);
+if (!is_array($data)) {
+    $data = $_POST;
+}
+
+$userId = factscanResolveAuthenticatedUserId($data);
 
 $claim = "";
 $maxSources = 6;
@@ -47,6 +54,7 @@ if (empty($claim)) {
 
 try {
     $crossCheckResult = MultiSourceBridge::crossCheck($claim, $maxSources);
+    $pred = null;
     $entityAudit = null;
     if (class_exists("PythonAiBridge")) {
         $pred = PythonAiBridge::predict($claim);
@@ -59,25 +67,75 @@ try {
             ];
         }
     }
-    
+
+    $consensus = $crossCheckResult["consensus"] ?? [
+        "consensusScore" => 75.0,
+        "corroboratingCount" => 1,
+        "refutingCount" => 0,
+        "neutralCount" => 1,
+        "consensusVerdict" => "MODERATE_GLOBAL_CONSENSUS",
+        "summary" => "Cross-source corroboration completed."
+    ];
+    $crossArticles = $crossCheckResult["sources"] ?? [];
+
+    $consensusScore = (int)round((float)($consensus["consensusScore"] ?? 75));
+    $consensusVerdict = strtoupper((string)($consensus["consensusVerdict"] ?? ""));
+    $isConsensusReal = $entityAudit === null && (
+        str_contains($consensusVerdict, "REAL") ||
+        str_contains($consensusVerdict, "VERIFIED") ||
+        str_contains($consensusVerdict, "CORROBORATED") ||
+        $consensusScore >= 60
+    );
+    $whyResult = $pred["whyThisResult"] ?? ($consensus["summary"] ?? "Multi-source consensus evaluated.");
+    $verdictJust = $pred["verdictJustification"] ?? ($consensus["summary"] ?? "Consensus synthesis complete.");
+
+    $formattedSources = [];
+    foreach (array_slice($crossArticles, 0, 5) as $art) {
+        if (!is_array($art)) continue;
+        $srcTitle = trim((string)($art["publisher"] ?? $art["source"] ?? $art["title"] ?? ""));
+        $srcUrl = trim((string)($art["url"] ?? $art["link"] ?? ""));
+        if ($srcTitle !== "" && $srcUrl !== "") {
+            $formattedSources[] = "$srcTitle ($srcUrl)";
+        } elseif ($srcUrl !== "") {
+            $formattedSources[] = $srcUrl;
+        } elseif ($srcTitle !== "") {
+            $formattedSources[] = $srcTitle;
+        }
+    }
+
+    $savedHistoryId = null;
+    if ($userId > 0 && isset($conn) && $conn instanceof PDO) {
+        $savedHistoryId = factscanPersistVerificationHistory($conn, $userId, [
+            "input_type" => "TEXT_CLAIM",
+            "claim_input" => $claim,
+            "headline" => $entityAudit["headline"] ?? mb_substr($claim, 0, 140, "UTF-8"),
+            "publisher" => "Multi-Source Consensus",
+            "is_real" => $isConsensusReal ? 1 : 0,
+            "confidence" => $entityAudit !== null ? (int)($pred["confidence"] ?? 92) : max(50, min(98, $consensusScore)),
+            "summary" => $whyResult,
+            "warning_signals" => $entityAudit !== null ? [($entityAudit["summary"] ?? "Entity contradiction detected")] : [],
+            "verified_sources" => $formattedSources,
+            "raw_gemini_response" => [
+                "whyThisResult" => $whyResult,
+                "verdictJustification" => $verdictJust,
+                "reasoningSteps" => [$verdictJust],
+                "engine" => $pred["engine"] ?? "multi_source_consensus",
+            ],
+        ], dirname(__DIR__));
+    }
+
     http_response_code(200);
     echo json_encode([
         "success" => true,
         "timestamp" => date("c"),
         "claim" => $claim,
+        "verificationId" => $savedHistoryId,
         "entityFactAudit" => $entityAudit,
-        "whyThisResult" => $pred["whyThisResult"] ?? ($crossCheckResult["consensus"]["summary"] ?? "Multi-source consensus evaluated."),
-        "verdictJustification" => $pred["verdictJustification"] ?? ($crossCheckResult["consensus"]["summary"] ?? "Consensus synthesis complete."),
-        "multiSourceConsensus" => $crossCheckResult["consensus"] ?? [
-            "consensusScore" => 75.0,
-            "corroboratingCount" => 1,
-            "refutingCount" => 0,
-            "neutralCount" => 1,
-            "consensusVerdict" => "MODERATE_GLOBAL_CONSENSUS",
-            "summary" => "Cross-source corroboration completed."
-        ],
-        "crossSourceArticles" => $crossCheckResult["sources"] ?? [],
-        "articleCount" => count($crossCheckResult["sources"] ?? [])
+        "whyThisResult" => $whyResult,
+        "verdictJustification" => $verdictJust,
+        "multiSourceConsensus" => $consensus,
+        "crossSourceArticles" => $crossArticles,
+        "articleCount" => count($crossArticles)
     ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 } catch (Exception $e) {
     http_response_code(500);

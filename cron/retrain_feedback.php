@@ -6,9 +6,9 @@ header("Content-Type: application/json; charset=UTF-8");
 
 require_once __DIR__ . "/../config/db.php";
 
-$datasetPath = __DIR__ . "/../ml/data/large_news_dataset.csv";
-$sampleDatasetPath = __DIR__ . "/../ml/data/sample_dataset.csv";
-$trainScript = __DIR__ . "/../ml/train_engine.php";
+$datasetPath = __DIR__ . "/../python file/data/large_news_dataset.csv";
+$sampleDatasetPath = __DIR__ . "/../python file/data/sample_dataset.csv";
+$trainScript = __DIR__ . "/../python file/train_engine.php";
 
 $ingestedCount = 0;
 

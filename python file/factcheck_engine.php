@@ -1,4 +1,4 @@
-<?php
+ <?php
 // FactScan AI - Embedded Machine Learning & Document Verification Engine
 
 require_once __DIR__ . "/../config/ai_bridge.php";
@@ -745,92 +745,370 @@ class FactCheckEngine {
     }
 
     /**
+     * Extract readable plain text and diagnostics from uploaded document files (PDF, DOCX, TXT, RTF, CSV, MD).
+     */
+    public static function extractDocumentDetails(string $filePath, string $originalName = ""): array {
+        $ext = strtolower(pathinfo($originalName ?: $filePath, PATHINFO_EXTENSION));
+        $baseResult = [
+            "success" => false,
+            "text" => "",
+            "extension" => $ext,
+            "isPdf" => ($ext === "pdf"),
+            "needsMultimodalFallback" => false,
+            "charCount" => 0,
+            "wordCount" => 0,
+            "message" => ""
+        ];
+
+        if (!file_exists($filePath) || !is_readable($filePath)) {
+            $baseResult["message"] = "Uploaded file is missing or unreadable.";
+            return $baseResult;
+        }
+
+        $raw = @file_get_contents($filePath);
+        if ($raw === false || $raw === "") {
+            $baseResult["message"] = "Uploaded file is empty.";
+            return $baseResult;
+        }
+
+        $isPdfMagic = (strncmp($raw, "%PDF", 4) === 0) || (strpos(substr($raw, 0, 1024), "%PDF-") !== false);
+        $isZipMagic = (strncmp($raw, "PK\x03\x04", 4) === 0);
+        if ($isPdfMagic) {
+            $baseResult["isPdf"] = true;
+        }
+
+        // 1. Plain Text, Markdown, CSV, JSON, LOG
+        if (!$isPdfMagic && !$isZipMagic && in_array($ext, ["txt", "md", "csv", "json", "log"], true)) {
+            $content = preg_replace('/^\xEF\xBB\xBF/', '', $raw);
+            if (function_exists('mb_check_encoding') && !mb_check_encoding($content, 'UTF-8')) {
+                $content = @mb_convert_encoding($content, 'UTF-8', 'UTF-8,ISO-8859-1,Windows-1252');
+            }
+            $content = str_replace(["\r\n", "\r"], "\n", (string)$content);
+            $content = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', ' ', $content);
+            $content = preg_replace('/[ \t]+/', ' ', $content);
+            $content = preg_replace("/\n{3,}/", "\n\n", $content);
+            $clean = trim(mb_substr($content, 0, 12000, 'UTF-8'));
+
+            if (mb_strlen($clean, 'UTF-8') >= 10) {
+                $baseResult["success"] = true;
+                $baseResult["text"] = $clean;
+                $baseResult["charCount"] = mb_strlen($clean, 'UTF-8');
+                $baseResult["wordCount"] = str_word_count($clean);
+                $baseResult["message"] = "Plain text extracted successfully.";
+                return $baseResult;
+            }
+            $baseResult["message"] = "Text document contained insufficient readable content.";
+            return $baseResult;
+        }
+
+        // 2. Rich Text Format (RTF)
+        if ($ext === "rtf" || strncmp(ltrim($raw), "{\\rtf", 5) === 0) {
+            $rtf = preg_replace('/\{\\\\(?:fonttbl|colortbl|stylesheet|info|pict|object|\*)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/is', ' ', $raw);
+            $rtf = str_replace(["\\par", "\\line", "\\tab"], ["\n", "\n", " "], $rtf);
+            $rtf = preg_replace('/\\\\[a-z]+\-?\d*\s?/i', '', $rtf);
+            $rtf = str_replace(["{", "}"], " ", $rtf);
+            $rtf = trim(preg_replace('/\s+/', ' ', $rtf));
+            $clean = mb_substr($rtf, 0, 12000, 'UTF-8');
+            if (self::isReadableDocumentText($clean)) {
+                $baseResult["success"] = true;
+                $baseResult["text"] = $clean;
+                $baseResult["charCount"] = mb_strlen($clean, 'UTF-8');
+                $baseResult["wordCount"] = str_word_count($clean);
+                $baseResult["message"] = "RTF document extracted successfully.";
+                return $baseResult;
+            }
+            $baseResult["message"] = "Could not extract readable prose from RTF document.";
+            return $baseResult;
+        }
+
+        // 3. DOCX Document (ZIP XML) — preserve paragraph & cell whitespace, never dump raw ZIP bytes
+        if ($ext === "docx" || ($isZipMagic && $ext !== "pdf")) {
+            if (!class_exists("ZipArchive")) {
+                $baseResult["message"] = "Server ZipArchive extension is required to read DOCX files.";
+                return $baseResult;
+            }
+            $zip = new ZipArchive();
+            if ($zip->open($filePath) === true) {
+                $xmlParts = [];
+                $mainXml = $zip->getFromName("word/document.xml");
+                if ($mainXml !== false) {
+                    $xmlParts[] = $mainXml;
+                }
+                for ($i = 0; $i < $zip->numFiles; $i++) {
+                    $entryName = $zip->getNameIndex($i);
+                    if (is_string($entryName) && preg_match('#^word/(header|footer|footnotes|endnotes)\d*\.xml$#i', $entryName)) {
+                        $extraXml = $zip->getFromIndex($i);
+                        if ($extraXml !== false) {
+                            $xmlParts[] = $extraXml;
+                        }
+                    }
+                }
+                $zip->close();
+
+                if (!empty($xmlParts)) {
+                    $combinedXml = implode("\n", $xmlParts);
+                    $combinedXml = preg_replace('#</(?:w:p|w:tr|w:h1|w:h2)>|<w:br[^>]*/>|<w:cr[^>]*/>#i', "\n", $combinedXml);
+                    $combinedXml = preg_replace('#</w:tc>|<w:tab[^>]*/>#i', " ", $combinedXml);
+                    $text = strip_tags($combinedXml);
+                    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                    $text = preg_replace('/[ \t]+/', ' ', $text);
+                    $text = preg_replace('/ *\n+ */', "\n", $text);
+                    $text = preg_replace("/\n{3,}/", "\n\n", $text);
+                    $clean = trim(mb_substr($text, 0, 12000, 'UTF-8'));
+
+                    if (self::isReadableDocumentText($clean)) {
+                        $baseResult["success"] = true;
+                        $baseResult["text"] = $clean;
+                        $baseResult["charCount"] = mb_strlen($clean, 'UTF-8');
+                        $baseResult["wordCount"] = str_word_count($clean);
+                        $baseResult["message"] = "DOCX document extracted successfully.";
+                        return $baseResult;
+                    }
+                }
+            }
+            $baseResult["message"] = "Could not read text from DOCX archive (the file may be corrupted or encrypted).";
+            return $baseResult;
+        }
+
+        // 4. PDF Document Parser — never emit XMP/binary noise
+        if ($isPdfMagic || $ext === "pdf") {
+            $baseResult["isPdf"] = true;
+            $extractedText = self::parsePdfText($raw);
+            $clean = trim(mb_substr($extractedText, 0, 12000, 'UTF-8'));
+
+            if (self::isReadableDocumentText($clean)) {
+                $baseResult["success"] = true;
+                $baseResult["text"] = $clean;
+                $baseResult["charCount"] = mb_strlen($clean, 'UTF-8');
+                $baseResult["wordCount"] = str_word_count($clean);
+                $baseResult["message"] = "PDF text extracted successfully.";
+                return $baseResult;
+            }
+
+            $baseResult["needsMultimodalFallback"] = true;
+            $baseResult["message"] = "PDF has no selectable plain-text layer (it may be scanned, image-based, or custom-font encoded).";
+            return $baseResult;
+        }
+
+        // 5. Fallback for unknown files: accept ONLY if genuine UTF-8 readable text (never binary bytes)
+        if (!preg_match('/[\x00-\x08\x0E-\x1F]/', substr($raw, 0, 2048))) {
+            $clean = trim(mb_substr(preg_replace('/\s+/', ' ', $raw), 0, 12000, 'UTF-8'));
+            if (self::isReadableDocumentText($clean)) {
+                $baseResult["success"] = true;
+                $baseResult["text"] = $clean;
+                $baseResult["charCount"] = mb_strlen($clean, 'UTF-8');
+                $baseResult["wordCount"] = str_word_count($clean);
+                $baseResult["message"] = "Document text extracted successfully.";
+                return $baseResult;
+            }
+        }
+
+        $baseResult["message"] = "Unsupported or unreadable binary document format.";
+        return $baseResult;
+    }
+
+    /**
      * Extract readable plain text from uploaded document files (PDF, DOCX, TXT, etc.)
      */
     public static function extractTextFromDocument(string $filePath, string $originalName = ""): string {
-        if (!file_exists($filePath)) {
+        $details = self::extractDocumentDetails($filePath, $originalName);
+        return (string)($details["text"] ?? "");
+    }
+
+    /**
+     * Validate that extracted document text represents coherent prose rather than binary/XMP/metadata noise.
+     */
+    private static function isReadableDocumentText(string $text): bool {
+        $trimmed = trim(preg_replace('/\s+/', ' ', $text));
+        if (mb_strlen($trimmed, 'UTF-8') < 12) {
+            return false;
+        }
+
+        // Reject known raw PDF / XMP / C2PA metadata patterns when paired with sparse real text
+        $strippedNoise = preg_replace('/\bContent Credentials\b/i', '', $trimmed);
+        $strippedNoise = preg_replace('/\b(opensource|xmpmeta|adobe:ns:meta|FlateDecode|endobj|endstream|obj)\b/i', '', $strippedNoise);
+        $strippedNoise = trim(preg_replace('/\s+/', ' ', $strippedNoise));
+
+        if (mb_strlen($strippedNoise, 'UTF-8') < 12) {
+            return false;
+        }
+
+        preg_match_all('/\b[a-zA-Z]{2,}\b/u', $strippedNoise, $alphaWords);
+        $wordCount = count($alphaWords[0] ?? []);
+        if ($wordCount < 3) {
+            return false;
+        }
+
+        $tokens = preg_split('/\s+/', $strippedNoise) ?: [];
+        $totalTokens = max(1, count($tokens));
+        $gibberishTokens = 0;
+        foreach ($tokens as $tok) {
+            // Flag tokens with mixed digits/punctuation like "4I.hY1?,kq" or "T95EZ"
+            if (preg_match('/^(?=.*\d)(?=.*[a-zA-Z])[a-zA-Z0-9.,?!;:\'"\/\-]{4,}$/', $tok) && !preg_match('/^(20\d{2}|19\d{2}|\d+(?:st|nd|rd|th|kg|km|mg|gb|mb|pm|am))$/i', $tok)) {
+                $gibberishTokens++;
+            } elseif (strlen($tok) > 3 && !preg_match('/[aeiouyAEIOUY]/', $tok) && preg_match('/[^a-zA-Z0-9\.,;:!?()\-\'\"]/', $tok)) {
+                $gibberishTokens++;
+            }
+        }
+        if ($totalTokens >= 5 && ($gibberishTokens / $totalTokens) > 0.35 && $wordCount < 15) {
+            return false;
+        }
+
+        preg_match_all('/[a-zA-Z]/', $strippedNoise, $letters);
+        preg_match_all('/\S/', $strippedNoise, $nonSpace);
+        $letterRatio = count($letters[0] ?? []) / max(1, count($nonSpace[0] ?? []));
+        return $letterRatio >= 0.42;
+    }
+
+    private static function decodePdfLiteralString(string $rawStr): string {
+        // Remove PDF backslash line continuations first
+        $str = preg_replace("/\\\\(?:\r\n|\r|\n)/", "", $rawStr);
+        $str = preg_replace_callback('/\\\\([0-7]{1,3})/', function ($m) {
+            return chr(octdec($m[1]));
+        }, $str);
+        $str = strtr($str, [
+            '\\n' => "\n",
+            '\\r' => "\r",
+            '\\t' => "\t",
+            '\\b' => "",
+            '\\f' => "\n",
+            '\\(' => '(',
+            '\\)' => ')',
+            '\\\\' => '\\'
+        ]);
+
+        // Decode UTF-16BE if BOM present
+        if (strncmp($str, "\xFE\xFF", 2) === 0 && function_exists('mb_convert_encoding')) {
+            $str = @mb_convert_encoding(substr($str, 2), 'UTF-8', 'UTF-16BE') ?: "";
+        }
+
+        $str = preg_replace('/[^\x09\x0A\x20-\x7E\x{00A0}-\x{FFFF}]/u', '', $str) ?? "";
+        return $str;
+    }
+
+    private static function decodePdfHexString(string $hex): string {
+        $cleanHex = preg_replace('/[^0-9A-Fa-f]/', '', $hex);
+        if ($cleanHex === '' || strlen($cleanHex) < 2) {
             return "";
         }
-
-        $ext = strtolower(pathinfo($originalName ?: $filePath, PATHINFO_EXTENSION));
-
-        // 1. Plain Text, Markdown, CSV, JSON
-        if (in_array($ext, ["txt", "md", "csv", "json", "rtf", "log"])) {
-            $content = file_get_contents($filePath);
-            return trim(preg_replace('/[^\x20-\x7E\t\r\n]/', ' ', substr($content, 0, 10000)));
+        if (strlen($cleanHex) % 2 !== 0) {
+            $cleanHex .= '0';
         }
+        $bin = @hex2bin($cleanHex);
+        if ($bin === false || $bin === '') {
+            return "";
+        }
+        if (strncmp($bin, "\xFE\xFF", 2) === 0 && function_exists('mb_convert_encoding')) {
+            return preg_replace('/[^\x09\x0A\x20-\x7E\x{00A0}-\x{FFFF}]/u', '', @mb_convert_encoding(substr($bin, 2), 'UTF-8', 'UTF-16BE') ?: "") ?? "";
+        }
+        // Reject raw CID glyph codes that yield non-printable bytes
+        $printable = preg_replace('/[^\x20-\x7E]/', '', $bin);
+        if (strlen($printable) < (strlen($bin) * 0.7)) {
+            return "";
+        }
+        return $printable;
+    }
 
-        // 2. DOCX Document (ZIP XML)
-        if ($ext === "docx" && class_exists("ZipArchive")) {
-            $zip = new ZipArchive();
-            if ($zip->open($filePath) === true) {
-                $xml = $zip->getFromName("word/document.xml");
-                $zip->close();
-                if ($xml) {
-                    $text = strip_tags($xml);
-                    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-                    return trim(preg_replace('/\s+/', ' ', substr($text, 0, 10000)));
+    private static function extractPdfOperatorsText(string $chunk): string {
+        $out = "";
+        if (!preg_match_all('/BT\b([\s\S]*?)ET\b/', $chunk, $btBlocks)) {
+            return "";
+        }
+        foreach ($btBlocks[1] as $block) {
+            // Literal string show operators: (text) Tj | ' | "
+            if (preg_match_all('/\(((?:\\\\.|[^\\\\\)])*)\)\s*(?:Tj|\'|")/s', $block, $tjs)) {
+                foreach ($tjs[1] as $str) {
+                    $decoded = self::decodePdfLiteralString($str);
+                    if ($decoded !== '') {
+                        $out .= $decoded . " ";
+                    }
                 }
             }
-        }
-
-        // 3. PDF Document Parser
-        $raw = file_get_contents($filePath);
-        if (strpos($raw, "%PDF") !== false || $ext === "pdf") {
-            $extractedText = self::parsePdfText($raw);
-            if (strlen(trim($extractedText)) > 30) {
-                return trim(substr($extractedText, 0, 10000));
+            // Hex string show operators: <hex> Tj
+            if (preg_match_all('/<([0-9A-Fa-f\s]+)>\s*(?:Tj|\'|")/s', $block, $hexTjs)) {
+                foreach ($hexTjs[1] as $hex) {
+                    $decoded = self::decodePdfHexString($hex);
+                    if ($decoded !== '') {
+                        $out .= $decoded . " ";
+                    }
+                }
             }
+            // Array text operators: [ (a) -20 (b) <hex> ] TJ
+            if (preg_match_all('/\[([\s\S]*?)\]\s*TJ\b/s', $block, $tjsArrays)) {
+                foreach ($tjsArrays[1] as $arr) {
+                    $line = "";
+                    if (preg_match_all('/\(((?:\\\\.|[^\\\\\)])*)\)|<([0-9A-Fa-f\s]+)>/', $arr, $parts, PREG_SET_ORDER)) {
+                        foreach ($parts as $part) {
+                            if (isset($part[1]) && $part[1] !== '') {
+                                $line .= self::decodePdfLiteralString($part[1]);
+                            } elseif (isset($part[2]) && $part[2] !== '') {
+                                $line .= self::decodePdfHexString($part[2]);
+                            }
+                        }
+                    }
+                    if (trim($line) !== '') {
+                        $out .= $line . " ";
+                    }
+                }
+            }
+            $out .= "\n";
         }
-
-        // Fallback: Extract printable ASCII and UTF-8 strings from binary stream
-        $clean = preg_replace('/[^\x20-\x7E\r\n\t]/', ' ', substr($raw, 0, 15000));
-        $clean = preg_replace('/\s+/', ' ', $clean);
-        return trim(substr($clean, 0, 8000));
+        return $out;
     }
 
     private static function parsePdfText(string $pdf): string {
         $text = "";
 
-        // Extract and uncompress FlateDecode streams
-        if (preg_match_all('/stream[\r\n]+(.*?)[\r\n]+endstream/is', $pdf, $matches)) {
-            foreach ($matches[1] as $stream) {
+        // 1. Parse compressed & uncompressed content streams cleanly (avoid stripping initial zlib bytes)
+        if (preg_match_all('/stream(?:\r\n|\n)(.*?)endstream/s', $pdf, $matches)) {
+            foreach ($matches[1] as $rawStream) {
+                $stream = preg_replace('/(?:\r\n|\n|\r)$/', '', $rawStream);
                 $data = $stream;
+
+                $decompressed = false;
                 if (function_exists('gzuncompress')) {
-                    $uncompressed = @gzuncompress($stream);
-                    if ($uncompressed !== false) {
-                        $data = $uncompressed;
+                    $tmp = @gzuncompress($stream);
+                    if ($tmp !== false) {
+                        $data = $tmp;
+                        $decompressed = true;
+                    }
+                }
+                if (!$decompressed && function_exists('zlib_decode')) {
+                    $tmp = @zlib_decode($stream);
+                    if ($tmp !== false) {
+                        $data = $tmp;
+                        $decompressed = true;
+                    }
+                }
+                if (!$decompressed && function_exists('gzinflate')) {
+                    $tmp = @gzinflate($stream);
+                    if ($tmp !== false) {
+                        $data = $tmp;
+                        $decompressed = true;
                     }
                 }
 
-                // Extract text from BT ... ET text blocks
-                if (preg_match_all('/BT[\s\S]*?ET/', $data, $btBlocks)) {
-                    foreach ($btBlocks[0] as $block) {
-                        if (preg_match_all('/\((.*?)\)\s*(?:Tj|\'|")/s', $block, $tjs)) {
-                            foreach ($tjs[1] as $str) {
-                                $text .= stripcslashes($str) . " ";
-                            }
-                        } elseif (preg_match_all('/\[(.*?)\]\s*TJ/s', $block, $tjsArray)) {
-                            foreach ($tjsArray[1] as $arr) {
-                                if (preg_match_all('/\((.*?)\)/s', $arr, $subStrs)) {
-                                    foreach ($subStrs[1] as $s) {
-                                        $text .= stripcslashes($s) . " ";
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Skip embedded XMP / C2PA Content Credentials XML metadata packets
+                $headSample = substr($data, 0, 1200);
+                if (stripos($headSample, 'xmpmeta') !== false || stripos($headSample, 'adobe:ns:meta') !== false || stripos($headSample, 'Content Credentials') !== false) {
+                    continue;
+                }
+
+                // Parse only readable text operator streams (ignore still-compressed binary font/image streams)
+                if ($decompressed || strpos($data, 'BT') !== false) {
+                    $text .= self::extractPdfOperatorsText($data);
                 }
             }
         }
 
-        if (strlen(trim($text)) < 50) {
-            if (preg_match_all('/\(([a-zA-Z0-9\s\.,;:!?\-\'"]{4,})\)/', $pdf, $matches)) {
-                $text = implode(" ", $matches[1]);
-            }
+        // 2. Also inspect top-level uncompressed BT...ET blocks outside streams if needed
+        if (strlen(trim($text)) < 20) {
+            $text .= self::extractPdfOperatorsText($pdf);
         }
 
-        return preg_replace('/\s+/', ' ', $text);
+        $text = preg_replace('/[ \t]+/', ' ', $text);
+        $text = preg_replace('/ *\n+ */', "\n", $text);
+        return trim(preg_replace("/\n{3,}/", "\n\n", $text));
     }
 }
 ?>

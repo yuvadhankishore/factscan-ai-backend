@@ -189,12 +189,16 @@ try {
 
     // 2. DELETE: Delete single item or clear all
     if ($method === "DELETE") {
+        require_once __DIR__ . "/../config/history_persistence.php";
         $action = trim($_GET["action"] ?? $input["action"] ?? "");
         $delId = filter_var($_GET["id"] ?? $input["id"] ?? null, FILTER_VALIDATE_INT);
 
         if ($action === "clear_all") {
+            $conn->prepare("DELETE FROM saved_verifications WHERE user_id = :uid")->execute([":uid" => $userId]);
+            $conn->prepare("DELETE FROM analysis_feedback WHERE user_id = :uid")->execute([":uid" => $userId]);
             $stmtDel = $conn->prepare("DELETE FROM verification_history WHERE user_id = :uid");
             $stmtDel->execute([":uid" => $userId]);
+            factscanInvalidatePersonalAnalysisCache((int)$userId, dirname(__DIR__));
             sendResponse(200, [
                 "success" => true,
                 "message" => "All verification history has been cleared successfully"
@@ -206,6 +210,11 @@ try {
             $stmtDel->execute([":id" => $delId, ":uid" => $userId]);
 
             if ($stmtDel->rowCount() > 0) {
+                $conn->prepare("DELETE FROM saved_verifications WHERE verification_id = :id AND user_id = :uid")
+                     ->execute([":id" => $delId, ":uid" => $userId]);
+                $conn->prepare("DELETE FROM analysis_feedback WHERE verification_id = :id AND user_id = :uid")
+                     ->execute([":id" => $delId, ":uid" => $userId]);
+                factscanInvalidatePersonalAnalysisCache((int)$userId, dirname(__DIR__));
                 sendResponse(200, [
                     "success" => true,
                     "message" => "History item removed successfully"

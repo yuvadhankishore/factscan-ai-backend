@@ -7,7 +7,7 @@ require_once __DIR__ . "/gemini_reasoning_agent.php";
 require_once __DIR__ . "/openai.php";
 require_once __DIR__ . "/ai_keys.php";
 require_once __DIR__ . "/multi_source_bridge.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 class AiAgentOrchestrator {
 
@@ -30,7 +30,13 @@ class AiAgentOrchestrator {
         $claimQuery = ($type === "URL" && $parsedArticle) ? ($parsedArticle["title"] ?? $text) : $text;
 
         // 0. Priority 0: Fast-Path Geopolitical, Multi-Domain Knowledge, and Trained Ensemble Verification via Python Bridge
-        if (class_exists("PythonAiBridge")) {
+        // Skip for multimodal payloads (scanned PDF/image/audio) and full-length multi-paragraph documents
+        $upperType = strtoupper(trim($type));
+        $isMediaOrLongDoc = !empty($base64Media)
+            || in_array($upperType, ["IMAGE", "IMAGE_OCR", "AUDIO", "AUDIO_TRANSCRIPT"], true)
+            || (($upperType === "DOCUMENT_UPLOAD" || $upperType === "DOCUMENT") && mb_strlen($text, 'UTF-8') > 400);
+
+        if (!$isMediaOrLongDoc && class_exists("PythonAiBridge")) {
             $entityResult = PythonAiBridge::predict($claimQuery);
             if ($entityResult && !empty($entityResult["verdict"])) {
                 $entityResult["geminiReasoningEngine"] = $entityResult["engine"] ?? "python_ensemble_reasoning";

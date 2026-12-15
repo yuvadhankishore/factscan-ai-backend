@@ -6,7 +6,7 @@
 
 require_once __DIR__ . "/../config/ai_bridge.php";
 require_once __DIR__ . "/../config/knowledge_db.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 echo "========================================================\n";
 echo "FACTSCAN AI - BACKEND REASONING & ACCURACY VERIFICATION\n";

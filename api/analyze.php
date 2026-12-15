@@ -19,6 +19,10 @@ if ($_SERVER["REQUEST_METHOD"] === "OPTIONS") {
     exit();
 }
 
+if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+    @session_start();
+}
+
 $backendRoot = dirname(__DIR__);
 $debugLogFile = $backendRoot . "/debug_log.txt";
 
@@ -41,6 +45,113 @@ $geminiApiKey = loadEnvKey();
 $inputRaw = file_get_contents("php://input");
 $postJson = json_decode($inputRaw, true) ?: [];
 
+$authUserId = filter_var($_SESSION["user_id"] ?? null, FILTER_VALIDATE_INT) ?: 0;
+if ($authUserId <= 0 && isset($_SERVER["HTTP_X_USER_ID"])) {
+    $authUserId = filter_var($_SERVER["HTTP_X_USER_ID"], FILTER_VALIDATE_INT) ?: 0;
+}
+if ($authUserId <= 0) {
+    $authUserId = filter_var($_POST["user_id"] ?? $postJson["user_id"] ?? $_GET["user_id"] ?? null, FILTER_VALIDATE_INT) ?: 0;
+}
+
+function persistAnalyzeRecordIfAuthenticated(
+    int $userId,
+    ?PDO $conn,
+    string $type,
+    string $rawInput,
+    string $targetUrl,
+    array &$payload,
+    string $backendRoot
+): void {
+    if ($userId <= 0 || !$conn) {
+        return;
+    }
+
+    try {
+        $stmtSet = $conn->prepare("SELECT auto_save_history FROM user_settings WHERE user_id = :uid LIMIT 1");
+        $stmtSet->execute([":uid" => $userId]);
+        $sRow = $stmtSet->fetch(PDO::FETCH_ASSOC);
+        if ($sRow && !(bool)$sRow["auto_save_history"]) {
+            return;
+        }
+
+        $upperType = strtoupper(trim($type));
+        if ($upperType === "URL") {
+            $dbInputType = "URL";
+        } elseif (in_array($upperType, ["DOCUMENT", "DOCUMENT_UPLOAD", "IMAGE", "IMAGE_OCR", "AUDIO", "AUDIO_TRANSCRIPT"], true)) {
+            $dbInputType = "DOCUMENT_UPLOAD";
+        } else {
+            $dbInputType = "TEXT_CLAIM";
+        }
+
+        $claimSource = ($dbInputType === "URL" && $targetUrl !== "") ? $targetUrl : $rawInput;
+        $claimToSave = mb_substr(trim($claimSource), 0, 5000, "UTF-8");
+        $headlineToSave = mb_substr(trim((string)($payload["headline"] ?? "Analyzed Claim")), 0, 250, "UTF-8");
+        $publisherToSave = mb_substr(trim((string)($payload["publisher"] ?? "FactScan AI Engine")), 0, 95, "UTF-8");
+
+        if ($claimToSave === "" && $headlineToSave === "") {
+            return;
+        }
+
+        // Prevent duplicate rows from rapid cache-hit refreshes for the same user
+        $stmtDup = $conn->prepare(
+            "SELECT id FROM verification_history
+             WHERE user_id = :uid AND headline = :headline
+               AND created_at >= DATE_SUB(NOW(), INTERVAL 3 MINUTE)
+             ORDER BY id DESC LIMIT 1"
+        );
+        $stmtDup->execute([":uid" => $userId, ":headline" => $headlineToSave]);
+        $existingId = $stmtDup->fetchColumn();
+        if ($existingId) {
+            $persistedId = (int)$existingId;
+        } else {
+            $signalsList = $payload["result"]["warningSignals"] ?? $payload["reasoning"] ?? [];
+            $verifiedList = $payload["result"]["verifiedSources"] ?? [];
+            $isRealVal = !empty($payload["isReal"]) ? 1 : 0;
+            $confVal = (int)($payload["confidenceScore"] ?? ($payload["result"]["confidence"] ?? 80));
+
+            $stmtIns = $conn->prepare(
+                "INSERT INTO verification_history (
+                    user_id, input_type, claim_input, headline, publisher,
+                    is_real, confidence, summary, warning_signals, verified_sources,
+                    raw_gemini_response
+                ) VALUES (
+                    :user_id, :input_type, :claim_input, :headline, :publisher,
+                    :is_real, :confidence, :summary, :warning_signals, :verified_sources,
+                    :raw_gemini_response
+                )"
+            );
+            $stmtIns->execute([
+                ":user_id" => $userId,
+                ":input_type" => $dbInputType,
+                ":claim_input" => $claimToSave,
+                ":headline" => $headlineToSave,
+                ":publisher" => $publisherToSave !== "" ? $publisherToSave : "FactScan AI Engine",
+                ":is_real" => $isRealVal,
+                ":confidence" => $confVal,
+                ":summary" => (string)($payload["summary"] ?? ""),
+                ":warning_signals" => json_encode(is_array($signalsList) ? $signalsList : [], JSON_UNESCAPED_UNICODE),
+                ":verified_sources" => json_encode(is_array($verifiedList) ? $verifiedList : [], JSON_UNESCAPED_UNICODE),
+                ":raw_gemini_response" => (string)($payload["reasoningEngine"] ?? "factscan_analyze_sync")
+            ]);
+            $persistedId = (int)$conn->lastInsertId();
+
+            $cacheDir = $backendRoot . "/storage/cache";
+            @unlink($cacheDir . "/personal_analysis_{$userId}_week.json");
+            @unlink($cacheDir . "/personal_analysis_{$userId}_month.json");
+        }
+
+        if ($persistedId > 0) {
+            $payload["id"] = $persistedId;
+            $payload["persistedInHistory"] = true;
+            if (isset($payload["result"]) && is_array($payload["result"])) {
+                $payload["result"]["id"] = $persistedId;
+            }
+        }
+    } catch (Throwable $e) {
+        logDebug("Non-fatal history sync skip for user {$userId}: " . $e->getMessage());
+    }
+}
+
 $type = strtoupper(trim($_POST["type"] ?? $postJson["type"] ?? "TEXT"));
 $rawInput = trim($_POST["input"] ?? $_POST["text"] ?? $_POST["claim"] ?? $postJson["input"] ?? $postJson["text"] ?? $postJson["claim"] ?? "");
 $urlInput = trim($_POST["url"] ?? $postJson["url"] ?? "");
@@ -52,13 +163,75 @@ if (empty($rawInput) && !empty($urlInput)) {
     $type = "URL";
 }
 
-// Check for uploaded file
-if (isset($_FILES["file"]) && is_uploaded_file($_FILES["file"]["tmp_name"])) {
-    $type = "DOCUMENT";
-    require_once __DIR__ . "/../ml/factcheck_engine.php";
-    $extracted = FactCheckEngine::extractTextFromDocument($_FILES["file"]["tmp_name"], $_FILES["file"]["name"]);
-    if (!empty($extracted)) {
-        $rawInput = $extracted;
+// Check for uploaded file (with explicit upload error reporting & multimodal fallback)
+$base64Media = null;
+$mimeType = null;
+$docExtractionText = "";
+$docRagQuery = "";
+$docNeedsMultimodalPdf = false;
+$uploadedFileName = "";
+$userPromptContext = $rawInput;
+
+if (isset($_FILES["file"]) && $_FILES["file"]["error"] !== UPLOAD_ERR_NO_FILE) {
+    if ($_FILES["file"]["error"] !== UPLOAD_ERR_OK) {
+        $errCode = (int)$_FILES["file"]["error"];
+        $errMsg = ($errCode === UPLOAD_ERR_INI_SIZE || $errCode === UPLOAD_ERR_FORM_SIZE)
+            ? "Uploaded file exceeds server upload limit (" . ini_get("upload_max_filesize") . ")."
+            : "File upload failed (error code {$errCode}).";
+        http_response_code(400);
+        echo json_encode(["success" => false, "error" => $errMsg]);
+        logDebug("Rejected upload: $errMsg");
+        exit();
+    }
+
+    if (is_uploaded_file($_FILES["file"]["tmp_name"])) {
+        $uploadedFileName = $_FILES["file"]["name"] ?? "uploaded_file";
+        $fTmp = $_FILES["file"]["tmp_name"];
+
+        if (preg_match('/\.(jpg|jpeg|png|webp)$/i', $uploadedFileName)) {
+            $type = "IMAGE";
+            $base64Media = base64_encode(file_get_contents($fTmp));
+            $mimeType = mime_content_type($fTmp) ?: "image/jpeg";
+            if ($rawInput === "") {
+                $rawInput = "[Uploaded Image for Visual Fact-Checking: {$uploadedFileName}]";
+            }
+        } elseif (preg_match('/\.(mp3|wav|m4a|aac|ogg)$/i', $uploadedFileName)) {
+            $type = "AUDIO";
+            $base64Media = base64_encode(file_get_contents($fTmp));
+            $mimeType = mime_content_type($fTmp) ?: "audio/mpeg";
+            if ($rawInput === "") {
+                $rawInput = "[Uploaded Audio for Fact-Checking: {$uploadedFileName}]";
+            }
+        } else {
+            $type = "DOCUMENT";
+            require_once __DIR__ . "/../python file/factcheck_engine.php";
+            $docDetails = FactCheckEngine::extractDocumentDetails($fTmp, $uploadedFileName);
+            if ($docDetails["success"]) {
+                $docExtractionText = $docDetails["text"];
+                $rawInput = ($userPromptContext !== "")
+                    ? ($docExtractionText . "\n\n[User Context / Question: {$userPromptContext}]")
+                    : $docExtractionText;
+            } elseif ($docDetails["isPdf"]) {
+                $fSize = @filesize($fTmp) ?: 0;
+                if ($fSize <= 0 || $fSize > (10 * 1024 * 1024)) {
+                    http_response_code(400);
+                    echo json_encode(["success" => false, "error" => "Uploaded PDF is empty or exceeds the 10 MB limit."]);
+                    exit();
+                }
+                $base64Media = base64_encode(file_get_contents($fTmp));
+                $mimeType = "application/pdf";
+                $docNeedsMultimodalPdf = true;
+                $rawInput = ($userPromptContext !== "")
+                    ? "[PDF Document Uploaded for Multimodal Fact-Checking: {$uploadedFileName}]\n\n[User Context / Question: {$userPromptContext}]"
+                    : "[PDF Document Uploaded for Multimodal Fact-Checking: {$uploadedFileName}]";
+            } else {
+                http_response_code(422);
+                $extractErr = $docDetails["message"] ?: "Could not extract readable text from '{$uploadedFileName}'.";
+                echo json_encode(["success" => false, "error" => $extractErr]);
+                logDebug("Rejected unreadable document '$uploadedFileName': $extractErr");
+                exit();
+            }
+        }
     }
 }
 
@@ -73,7 +246,7 @@ if (empty($rawInput)) {
 logDebug("Incoming Verification: Type=$type | InputPreview=" . mb_substr($rawInput, 0, 100));
 
 // 3. 4-Layer URL Forensics & Resilient Extractor (JSON-LD, OpenGraph, <article>/<p>, Anti-Bot Slug Fallback, RDAP Age, Domain Trust)
-$reqUserId = (int)($_SERVER["HTTP_X_USER_ID"] ?? 0);
+$reqUserId = $authUserId;
 $extractedHeadline = "";
 $extractedPublisher = "FactScan Verification Engine";
 $contentToVerify = $rawInput;
@@ -110,9 +283,20 @@ if ($type === "URL" || filter_var($rawInput, FILTER_VALIDATE_URL) || $looksLikeU
         logDebug("URL Forensics '{$targetUrl}': Domain={$urlForensics['domain']} Status={$urlForensics['publisher_status']} Age={$urlForensics['domain_age']} Scrape={$urlForensics['scrape_status']} Clickbait={$urlForensics['clickbait_risk']}");
     }
 } else {
-    $lines = preg_split('/[\r\n]+/', $rawInput);
-    $firstLine = trim($lines[0] ?? "");
-    $extractedHeadline = mb_strlen($firstLine) <= 90 ? $firstLine : mb_substr($firstLine, 0, 85) . "...";
+    if ($type === "DOCUMENT" && $docExtractionText !== "") {
+        require_once __DIR__ . "/../python file/factcheck_engine.php";
+        $extractedHeadline = FactCheckEngine::extractSubjectOrThesis($docExtractionText);
+        $keyClaims = FactCheckEngine::extractKeyClaimsFromDocument($docExtractionText);
+        $docRagQuery = trim(implode(" ", array_slice($keyClaims, 0, 2))) ?: $extractedHeadline;
+    } elseif ($uploadedFileName !== "" && !empty($base64Media)) {
+        $extractedHeadline = $userPromptContext !== ""
+            ? mb_substr($userPromptContext, 0, 85, "UTF-8")
+            : (pathinfo($uploadedFileName, PATHINFO_FILENAME) . " (" . strtoupper($type) . ")");
+    } else {
+        $lines = preg_split('/[\r\n]+/', $rawInput);
+        $firstLine = trim($lines[0] ?? "");
+        $extractedHeadline = mb_strlen($firstLine) <= 90 ? $firstLine : mb_substr($firstLine, 0, 85) . "...";
+    }
 }
 
 // Check high-speed disk cache with dynamic freshness TTL
@@ -120,7 +304,15 @@ $forceRefresh = !empty($_GET["refresh"]) || !empty($_POST["refresh"]) || !empty(
 $isBreakingQuery = (bool)preg_match('/\b(today|now|breaking|latest|current|recent|just in|this week)\b/i', $contentToVerify);
 $cacheTtl = $isBreakingQuery ? 900 : 86400; // 15 mins for breaking news vs 24h for static claims
 
-$cacheSeed = ($type === "URL" && !empty($targetUrl)) ? ("URL_V2:" . trim(mb_strtolower($targetUrl))) : (strtoupper($type) . ":" . trim(mb_strtolower($contentToVerify)));
+if (!empty($base64Media)) {
+    $cacheSeed = strtoupper($type) . "_MEDIA_V2:" . md5($base64Media) . ":" . trim(mb_strtolower($userPromptContext));
+} elseif ($type === "DOCUMENT") {
+    $cacheSeed = "DOCUMENT_V2:" . trim(mb_strtolower($contentToVerify));
+} elseif ($type === "URL" && !empty($targetUrl)) {
+    $cacheSeed = "URL_V2:" . trim(mb_strtolower($targetUrl));
+} else {
+    $cacheSeed = strtoupper($type) . ":" . trim(mb_strtolower($contentToVerify));
+}
 $cacheKey = md5($cacheSeed);
 $cacheDir = $backendRoot . "/storage/cache";
 if (!is_dir($cacheDir)) {
@@ -146,22 +338,48 @@ if (!$forceRefresh && file_exists($cacheFile) && (time() - filemtime($cacheFile)
             $cachedData["result"]["clusterWarning"] = $cachedData["clusterWarning"];
         }
         logDebug("Cache HIT for key $cacheKey | Returning in <10ms");
+        persistAnalyzeRecordIfAuthenticated(
+            $authUserId,
+            $conn ?? null,
+            $type,
+            $rawInput,
+            $targetUrl ?? "",
+            $cachedData,
+            $backendRoot
+        );
         http_response_code(200);
         echo json_encode($cachedData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         exit();
     }
 }
 
-// 4. Primary: Call Primary Neural Verification (with 4-Layer URL Forensics + Wiki/RSS Context)
+// 4. Primary: Call Primary Neural Verification (with 4-Layer URL Forensics + Wiki/RSS Context + Multimodal Document/Media)
 $aiResult = null;
 if (!empty($geminiApiKey)) {
     $forensicsHint = $urlForensics ? ($urlForensics["publisher_status"] . " | Age: " . $urlForensics["domain_age"] . " | Clickbait: " . $urlForensics["clickbait_risk"] . " | Scrape: " . $urlForensics["scrape_status"]) : "";
     $geminiContent = $urlForensics
         ? "URL: {$urlForensics['url']}\nDOMAIN: {$urlForensics['domain']} ({$forensicsHint})\nEXTRACTED HEADLINE: {$extractedHeadline}\nCONTENT: " . $contentToVerify
         : $contentToVerify;
-    $aiResult = callGeminiWithSearchGrounding($geminiContent, $geminiApiKey, $extractedHeadline, $extractedPublisher);
+    $aiResult = callGeminiWithSearchGrounding(
+        $geminiContent,
+        $geminiApiKey,
+        $docRagQuery !== "" ? $docRagQuery : $extractedHeadline,
+        $extractedPublisher,
+        $base64Media,
+        $mimeType
+    );
 } else {
     logDebug("INFO: Routing directly to Evidence + Local Engine.");
+}
+
+if ($aiResult === null && !empty($base64Media)) {
+    http_response_code(422);
+    $mediaErr = $docNeedsMultimodalPdf
+        ? "This PDF ('{$uploadedFileName}') contains scanned pages or custom font encoding with no selectable text layer, and cloud multimodal reading is unavailable right now. Upload a screenshot/image or paste the text directly."
+        : "Uploaded media ('{$uploadedFileName}') could not be analyzed because cloud multimodal verification is currently unavailable.";
+    echo json_encode(["success" => false, "error" => $mediaErr]);
+    logDebug("Aborted multimodal fallback: $mediaErr");
+    exit();
 }
 
 // 5. Evidence-Grounded Keyless Pipeline: Wikipedia + DuckDuckGo + Google News RSS + Local Ollama (no silent ML fallback)
@@ -180,7 +398,7 @@ if ($aiResult === null) {
     };
 
     // Retrieve live evidence (Wikipedia API + DuckDuckGo Instant Answer + Google News RSS + MySQL index/world_facts)
-    $claimQuery = $extractedHeadline ?: $contentToVerify;
+    $claimQuery = $docRagQuery !== "" ? $docRagQuery : ($extractedHeadline ?: $contentToVerify);
     $hybrid = LiveNewsFetcher::retrieveHybridEvidence($claimQuery, $conn ?? null, 8);
     $topEvidence = $hybrid["topArticles"] ?? [];
     $wikiContext = $hybrid["wikiContext"] ?? ["sources" => []];
@@ -203,15 +421,16 @@ if ($aiResult === null) {
     }
     $ollamaTagsUrl = preg_replace('/\/api\/generate$/i', '/api/tags', $ollamaUrl);
 
-    // 5a. Check installed models via /api/tags
+    // 5a. Check installed models via /api/tags (fail fast if local Ollama daemon is offline)
     $tagsError = "";
     $installedModels = [];
+    $isLocalOllama = (bool)preg_match('#^https?://(127\.0\.0\.1|localhost)(:\d+)?/#i', $ollamaUrl);
     if (function_exists("curl_init")) {
         $chTags = curl_init($ollamaTagsUrl);
         curl_setopt_array($chTags, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT => 3,
-            CURLOPT_TIMEOUT => 5,
+            CURLOPT_CONNECTTIMEOUT_MS => $isLocalOllama ? 500 : 2000,
+            CURLOPT_TIMEOUT => 2,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_HTTPHEADER => ["User-Agent: FactScanAI/1.0"]
@@ -266,11 +485,11 @@ if ($aiResult === null) {
         . "- Breaking news confirmed by accredited wires -> REAL. Medical miracle cures/debunks -> FAKE. Exaggerated -> MISLEADING. No evidence -> UNVERIFIED.\n"
         . "Return strict JSON: {\"verdict\":\"REAL|FAKE|MISLEADING|UNVERIFIED\",\"confidenceScore\":0-100,\"summary\":\"2 concise sentences\",\"reasoning\":\"1-2 concise sentences citing evidence\"}";
 
-    // 5c. Call Local Ollama (/api/generate) with temperature=0 and timeout=60s
+    // 5c. Call Local Ollama (/api/generate) only if /api/tags confirmed the daemon is active
     $ollamaParsed = null;
     $ollamaFailReason = $tagsError;
 
-    if (function_exists("curl_init")) {
+    if (empty($tagsError) && function_exists("curl_init")) {
         $reqBody = json_encode([
             "model" => $ollamaModel,
             "prompt" => $prompt,
@@ -380,7 +599,7 @@ if ($aiResult === null) {
         // Fallback: FactCheckEngine (fast rules/domain/linguistic/ML) + Hybrid RSS/Wiki consensus
         $errDetail = $ollamaFailReason ?: "Local LLM inactive.";
         $logOllama("Using FactCheckEngine + Hybrid Evidence fallback ({$errDetail})");
-        require_once __DIR__ . "/../ml/factcheck_engine.php";
+        require_once __DIR__ . "/../python file/factcheck_engine.php";
         $fc = FactCheckEngine::evaluate($contentToVerify, $type, $urlForensics["url"] ?? null, $reqUserId > 0 ? $reqUserId : null);
 
         $fcVerdict = strtoupper((string)($fc["verdict"] ?? ($fc["isReal"] ? "REAL" : "FAKE")));
@@ -565,7 +784,7 @@ require_once __DIR__ . "/../config/profile_preferences_manager.php";
 $spreadMeta = ViralClusterTracker::trackClaimSpread($headline ?: $rawInput, $verdict, $conn ?? null);
 ViralClusterTracker::recordSpikeAlertIfNeeded($headline ?: $rawInput, $verdict, $spreadMeta["viralSpreadCount"] ?? 1, $conn ?? null);
 
-$userIdHeader = (int)($_SERVER["HTTP_X_USER_ID"] ?? 1);
+$userIdHeader = $authUserId > 0 ? $authUserId : 1;
 $domainCheckTarget = !empty($targetUrl) ? $targetUrl : $rawInput;
 $userDomainTrust = ($type === "URL" || filter_var($domainCheckTarget, FILTER_VALIDATE_URL))
     ? ProfilePreferencesManager::checkDomainStatus(max(1, $userIdHeader), $domainCheckTarget, $conn ?? null)
@@ -629,6 +848,16 @@ if (!empty($cacheFile)) {
     @file_put_contents($cacheFile, json_encode($responsePayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
 }
 
+persistAnalyzeRecordIfAuthenticated(
+    $authUserId,
+    $conn ?? null,
+    $type,
+    $rawInput,
+    $targetUrl ?? "",
+    $responsePayload,
+    $backendRoot
+);
+
 http_response_code(200);
 echo json_encode($responsePayload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 logDebug("Dispatched Response: Verdict=$verdict | Conf=$confidence | Sources=" . count($sources));
@@ -639,7 +868,14 @@ exit();
 // GEMINI REST API WITH GOOGLE SEARCH GROUNDING
 // =========================================================================
 
-function callGeminiWithSearchGrounding(string $content, string $apiKey, string $hintTitle, string $hintPub): ?array {
+function callGeminiWithSearchGrounding(
+    string $content,
+    string $apiKey,
+    string $hintTitle,
+    string $hintPub,
+    ?string $base64Media = null,
+    ?string $mimeType = null
+): ?array {
     $modelsToTry = [
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
@@ -684,36 +920,40 @@ PROMPT;
     $userMessage = "INVESTIGATE THIS CONTENT FOR FACTUAL AUTHENTICITY:\n\n" . $cleanContent;
 
     global $conn;
-    require_once __DIR__ . "/../config/db.php";
-    require_once __DIR__ . "/../config/live_news_fetcher.php";
-    $hybrid = LiveNewsFetcher::retrieveHybridEvidence($hintTitle ?: $cleanContent, $conn ?? null, 6);
-    $wikiCtx = $hybrid["wikiContext"] ?? [];
-    $ddgCtx = $hybrid["ddgContext"] ?? [];
-    $liveArticles = $hybrid["topArticles"] ?? [];
+    $isMediaPlaceholder = !empty($base64Media) && (bool)preg_match('/^\[(?:PDF Document|Uploaded Image|Uploaded Audio)/i', trim($cleanContent));
+    $liveArticles = [];
+    if (!$isMediaPlaceholder) {
+        require_once __DIR__ . "/../config/db.php";
+        require_once __DIR__ . "/../config/live_news_fetcher.php";
+        $hybrid = LiveNewsFetcher::retrieveHybridEvidence($hintTitle ?: $cleanContent, $conn ?? null, 6);
+        $wikiCtx = $hybrid["wikiContext"] ?? [];
+        $ddgCtx = $hybrid["ddgContext"] ?? [];
+        $liveArticles = $hybrid["topArticles"] ?? [];
 
-    if (!empty($wikiCtx["sources"]) || !empty($ddgCtx["abstract"])) {
-        $refBlock = "\n\nENCYCLOPEDIA REFERENCE CONTEXT (WIKIPEDIA & DUCKDUCKGO):\n";
-        foreach (array_slice($wikiCtx["sources"] ?? [], 0, 3) as $ws) {
-            $refBlock .= "- [" . ($ws["title"] ?? "Wikipedia") . "] " . mb_substr((string)($ws["snippet"] ?? ""), 0, 220) . "\n";
+        if (!empty($wikiCtx["sources"]) || !empty($ddgCtx["abstract"])) {
+            $refBlock = "\n\nENCYCLOPEDIA REFERENCE CONTEXT (WIKIPEDIA & DUCKDUCKGO):\n";
+            foreach (array_slice($wikiCtx["sources"] ?? [], 0, 3) as $ws) {
+                $refBlock .= "- [" . ($ws["title"] ?? "Wikipedia") . "] " . mb_substr((string)($ws["snippet"] ?? ""), 0, 220) . "\n";
+            }
+            if (!empty($ddgCtx["abstract"])) {
+                $refBlock .= "- [DuckDuckGo] " . mb_substr((string)$ddgCtx["abstract"], 0, 220) . "\n";
+            }
+            $userMessage .= $refBlock;
         }
-        if (!empty($ddgCtx["abstract"])) {
-            $refBlock .= "- [DuckDuckGo] " . mb_substr((string)$ddgCtx["abstract"], 0, 220) . "\n";
+
+        if (!empty($liveArticles)) {
+            $liveContext = "\n\nCONTEMPORARY LIVE NEWS WIRE DISPATCHES (RETRIEVED " . strtoupper(date("M j, Y")) . "):\n";
+            foreach ($liveArticles as $art) {
+                $liveContext .= "- [" . ($art["publisher"] ?? "Wire") . "] " . ($art["title"] ?? "") . " (Date: " . ($art["publishedAt"] ?? "") . ")\n";
+            }
+            $userMessage .= $liveContext;
+            logDebug("Injected " . count($liveArticles) . " live/wiki articles into Gemini prompt for real-time 2026 grounding.");
         }
-        $userMessage .= $refBlock;
     }
 
-    if (!empty($liveArticles)) {
-        $liveContext = "\n\nCONTEMPORARY LIVE NEWS WIRE DISPATCHES (RETRIEVED " . strtoupper(date("M j, Y")) . "):\n";
-        foreach ($liveArticles as $art) {
-            $liveContext .= "- [" . ($art["publisher"] ?? "Wire") . "] " . ($art["title"] ?? "") . " (Date: " . ($art["publishedAt"] ?? "") . ")\n";
-        }
-        $userMessage .= $liveContext;
-        logDebug("Injected " . count($liveArticles) . " live/wiki articles into Gemini prompt for real-time 2026 grounding.");
-    }
-
-    // Stage 1: Try with google_search grounding tool (skip for 10m if quota cooldown is active)
+    // Stage 1: Try with google_search grounding tool (skip for 10m if quota cooldown is active, or when binary inlineData is attached)
     $cooldownFile = dirname(__DIR__) . "/storage/cache/grounding_quota_cooldown.txt";
-    $skipGrounded = file_exists($cooldownFile) && (time() - (int)@file_get_contents($cooldownFile) < 600);
+    $skipGrounded = !empty($base64Media) || (file_exists($cooldownFile) && (time() - (int)@file_get_contents($cooldownFile) < 600));
 
     if (!$skipGrounded) {
         foreach ($modelsToTry as $model) {
@@ -766,32 +1006,52 @@ PROMPT;
                     logDebug("Successfully verified via grounded Gemini ($model)!");
                     return $parsed;
                 }
-            } elseif ($httpCode === 429) {
-                @file_put_contents($cooldownFile, (string)time());
-                logDebug("Search grounding quota reached (429). Activating 10m fast-skip to direct neural model.");
+            } elseif ($httpCode === 429 || $httpCode === 403) {
+                if ($httpCode === 429) {
+                    @file_put_contents($cooldownFile, (string)time());
+                }
+                $rotated = AIKeysConfig::rotateToNextKey();
+                if (!empty($rotated) && $rotated !== $apiKey) {
+                    $apiKey = $rotated;
+                    logDebug("Rotated Gemini key after Stage 1 HTTP $httpCode before falling back to Stage 2.");
+                }
+                logDebug("Search grounding quota/access limit ($httpCode). Activating fast-skip to direct neural model.");
                 break; // Stop grounded attempts immediately on quota limit
             }
         }
     }
 
-    // Stage 2: Direct Gemini Generative Verification (ultra-fast, bypasses search quota)
-    logDebug("Executing fast direct Gemini Generative verification...");
-    foreach ($modelsToTry as $model) {
+    // Stage 2: Direct Gemini Generative Verification (text + optional inlineData multimodal PDF/Image/Audio)
+    logDebug("Executing fast direct Gemini Generative verification..." . (!empty($base64Media) ? " [Multimodal {$mimeType}]" : ""));
+    $stage2Parts = [
+        ["text" => $systemPrompt . "\n\n" . $userMessage]
+    ];
+    if (!empty($base64Media)) {
+        $cleanB64 = preg_replace('/^data:[^;]+;base64,/i', '', $base64Media);
+        $stage2Parts[] = [
+            "inlineData" => [
+                "mimeType" => $mimeType ?: "application/pdf",
+                "data" => $cleanB64
+            ]
+        ];
+    }
+
+    $retriedOnBusy = false;
+    for ($idx = 0; $idx < count($modelsToTry); $idx++) {
+        $model = $modelsToTry[$idx];
         $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . urlencode($apiKey);
 
         $payload = [
             "contents" => [
                 [
                     "role" => "user",
-                    "parts" => [
-                        ["text" => $systemPrompt . "\n\n" . $userMessage]
-                    ]
+                    "parts" => $stage2Parts
                 ]
             ],
             "generationConfig" => [
                 "temperature" => 0.05,
                 "topP" => 0.8,
-                "maxOutputTokens" => 700
+                "maxOutputTokens" => !empty($base64Media) ? 1400 : 700
             ]
         ];
 
@@ -802,8 +1062,8 @@ PROMPT;
         curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json"]);
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 7);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
+        curl_setopt($ch, CURLOPT_TIMEOUT, !empty($base64Media) ? 25 : 10);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
 
@@ -838,8 +1098,15 @@ PROMPT;
                 logDebug("Rotated to backup Gemini API key after HTTP $httpCode.");
             }
             continue;
-        } elseif ($httpCode === 404 || $httpCode === 503) {
-            continue; // model unavailable or busy, try next immediately
+        } elseif ($httpCode === 503) {
+            if (!$retriedOnBusy && $idx === count($modelsToTry) - 1) {
+                $retriedOnBusy = true;
+                usleep(300000); // Brief 300ms backoff before one quick retry of primary model
+                $idx = -1;
+            }
+            continue;
+        } elseif ($httpCode === 404) {
+            continue;
         }
     }
 
