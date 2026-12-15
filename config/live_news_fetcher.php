@@ -331,11 +331,153 @@ class LiveNewsFetcher {
     }
 
     /**
+     * Prefetches RSS (US+IN), Wikipedia, and DuckDuckGo evidence in ONE concurrent curl_multi batch
+     * so hybrid retrieval takes <= ~3s total instead of sequential 8-20s network waits.
+     */
+    private static function prefetchExternalEvidence(string $claim, int $maxPerEdition = 5): void {
+        if (!function_exists('curl_multi_init')) return;
+        $keywords = self::extractSearchKeywords($claim);
+        if ($keywords === '') return;
+
+        $cacheDir = dirname(__DIR__) . "/storage/cache";
+        if (!is_dir($cacheDir)) @mkdir($cacheDir, 0777, true);
+
+        $kwHash = md5(mb_strtolower($keywords));
+        $rssCacheFile = $cacheDir . "/rss_multi_" . md5(mb_strtolower($keywords) . "_" . $maxPerEdition) . ".json";
+        $wikiCacheFile = $cacheDir . "/wiki_" . $kwHash . ".json";
+        $ddgCacheFile = $cacheDir . "/ddg_" . $kwHash . ".json";
+
+        $now = time();
+        $needRss = !(file_exists($rssCacheFile) && ($now - filemtime($rssCacheFile) < 300));
+        $needWiki = !(file_exists($wikiCacheFile) && ($now - filemtime($wikiCacheFile) < 300));
+        $needDdg = !(file_exists($ddgCacheFile) && ($now - filemtime($ddgCacheFile) < 300));
+
+        if (!$needRss && !$needWiki && !$needDdg) {
+            return;
+        }
+
+        $kwTokens = self::tokenizeForJaccard($keywords);
+        $entityKw = $kwTokens[0] ?? '';
+        $hasSeparateEntity = ($entityKw !== '' && count($kwTokens) >= 2 && mb_strtolower($entityKw) !== mb_strtolower($keywords));
+
+        $urls = [];
+        if ($needRss) {
+            $urls['rss_us'] = "https://news.google.com/rss/search?q=" . urlencode($keywords) . "&hl=en-US&gl=US&ceid=US:en";
+            $urls['rss_in'] = "https://news.google.com/rss/search?q=" . urlencode($keywords) . "&hl=en-IN&gl=IN&ceid=IN:en";
+        }
+        if ($needWiki) {
+            $urls['wiki_main'] = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" . urlencode($keywords) . "&utf8=1&format=json&srlimit=3";
+            if ($hasSeparateEntity) {
+                $urls['wiki_ent'] = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" . urlencode($entityKw) . "&utf8=1&format=json&srlimit=2";
+            }
+        }
+        if ($needDdg) {
+            $urls['ddg_main'] = "https://api.duckduckgo.com/?q=" . urlencode($keywords) . "&format=json&no_html=1&skip_disambig=1";
+            if ($hasSeparateEntity) {
+                $urls['ddg_ent'] = "https://api.duckduckgo.com/?q=" . urlencode($entityKw) . "&format=json&no_html=1&skip_disambig=1";
+            }
+        }
+
+        $mh = curl_multi_init();
+        $handles = [];
+        foreach ($urls as $key => $url) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_ENCODING => "",
+                CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
+                CURLOPT_TIMEOUT => 3,
+                CURLOPT_CONNECTTIMEOUT => 2,
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => false,
+                CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+            ]);
+            curl_multi_add_handle($mh, $ch);
+            $handles[$key] = $ch;
+        }
+
+        $active = null;
+        do {
+            $mrc = curl_multi_exec($mh, $active);
+            if ($active) curl_multi_select($mh, 0.1);
+        } while ($active && $mrc === CURLM_OK);
+
+        $responses = [];
+        foreach ($handles as $key => $ch) {
+            $responses[$key] = [
+                'code' => (int)curl_getinfo($ch, CURLINFO_HTTP_CODE),
+                'body' => (string)curl_multi_getcontent($ch),
+            ];
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+        }
+        curl_multi_close($mh);
+
+        if ($needRss) {
+            $merged = [];
+            $seenTitles = [];
+            foreach (['rss_us' => 'US', 'rss_in' => 'IN'] as $rKey => $region) {
+                $r = $responses[$rKey] ?? ['code' => 0, 'body' => ''];
+                if ($r['code'] === 200 && $r['body'] !== '') {
+                    foreach (self::parseRssFeed($r['body'], $maxPerEdition) as $art) {
+                        $tKey = mb_strtolower($art['title']);
+                        if (isset($seenTitles[$tKey])) continue;
+                        $seenTitles[$tKey] = true;
+                        $art['region'] = $region;
+                        $art['source_tier'] = self::inferSourceTier($art['publisher'], $art['title']);
+                        $merged[] = $art;
+                    }
+                }
+            }
+            @file_put_contents($rssCacheFile, json_encode($merged, JSON_UNESCAPED_UNICODE));
+        }
+
+        if ($needWiki) {
+            $wMain = $responses['wiki_main'] ?? ['code' => 0, 'body' => ''];
+            $wEnt = $responses['wiki_ent'] ?? ['code' => 0, 'body' => ''];
+            $decodedFirst = ($wMain['code'] === 200 && $wMain['body'] !== '') ? @json_decode($wMain['body'], true) : null;
+            $rawWikiJson = ($wMain['code'] === 200 && $wMain['body'] !== '') ? $wMain['body'] : null;
+            $wikiCode = $wMain['code'];
+
+            if ($wEnt['code'] === 200 && $wEnt['body'] !== '') {
+                $entData = @json_decode($wEnt['body'], true);
+                if (!empty($entData["query"]["search"])) {
+                    $origItems = $decodedFirst["query"]["search"] ?? [];
+                    $mergedItems = array_merge($entData["query"]["search"], $origItems);
+                    if (!is_array($decodedFirst)) $decodedFirst = ["query" => []];
+                    $decodedFirst["query"]["search"] = array_slice($mergedItems, 0, 3);
+                    $rawWikiJson = json_encode($decodedFirst);
+                    $wikiCode = 200;
+                }
+            }
+            if ($wikiCode === 200 && $rawWikiJson) {
+                @file_put_contents($wikiCacheFile, $rawWikiJson);
+            }
+        }
+
+        if ($needDdg) {
+            $ddgSources = [];
+            $ddgAbstract = "";
+            foreach (['ddg_main' => $keywords, 'ddg_ent' => $entityKw] as $dKey => $dQuery) {
+                $dResp = $responses[$dKey] ?? ['code' => 0, 'body' => ''];
+                if ($dResp['code'] >= 200 && $dResp['code'] < 400 && $dResp['body'] !== '') {
+                    if (self::extractDuckDuckGoFromJson($dResp['body'], $dQuery, $ddgSources, $ddgAbstract)) {
+                        break;
+                    }
+                }
+            }
+            @file_put_contents($ddgCacheFile, json_encode(["sources" => $ddgSources, "abstract" => $ddgAbstract], JSON_UNESCAPED_UNICODE));
+        }
+    }
+
+    /**
      * Hybrid Real-Time + Indexed Retrieval:
      * Merges global_news_index + live en-IN/en-US Google News RSS + world_facts + Wikipedia context
      * into the top N ranked evidence items with consensus signals.
      */
     public static function retrieveHybridEvidence(string $claim, ?PDO $conn = null, int $maxTotal = 8): array {
+        self::prefetchExternalEvidence($claim, 5);
         $indexedArticles = self::searchGlobalNewsIndex($claim, $conn, 8);
         $liveRssArticles = self::fetchMultiEditionRss($claim, 5);
         $worldFacts = self::searchWorldFacts($claim, $conn, 3);
@@ -772,13 +914,58 @@ class LiveNewsFetcher {
     }
 
     /**
-     * Keyless DuckDuckGo Instant Answer API (Windows XAMPP SSL-safe + User-Agent).
+     * Keyless DuckDuckGo Instant Answer API (Windows XAMPP SSL-safe + 5-min file cache).
      */
+    private static function extractDuckDuckGoFromJson(string $raw, string $q, array &$sources, string &$abstractSummary): bool {
+        $d = @json_decode($raw, true);
+        if (!is_array($d)) return false;
+
+        $abs = trim((string)($d["AbstractText"] ?? $d["Answer"] ?? ""));
+        $heading = trim((string)($d["Heading"] ?? $q));
+        $absUrl = trim((string)($d["AbstractURL"] ?? "https://duckduckgo.com/?q=" . urlencode($q)));
+        if ($abs !== "") {
+            $abstractSummary = $abs;
+            $sources[] = [
+                "title" => "Knowledge Reference: " . $heading,
+                "snippet" => mb_substr($abs, 0, 260),
+                "url" => $absUrl,
+                "publisher" => "FactScan Knowledge Index",
+                "isLive" => true
+            ];
+            return true;
+        }
+        if (!empty($d["RelatedTopics"][0]["Text"])) {
+            $rt = trim((string)$d["RelatedTopics"][0]["Text"]);
+            $rtUrl = trim((string)($d["RelatedTopics"][0]["FirstURL"] ?? $absUrl));
+            $sources[] = [
+                "title" => "Knowledge Reference: " . $heading,
+                "snippet" => mb_substr($rt, 0, 240),
+                "url" => $rtUrl,
+                "publisher" => "FactScan Knowledge Index",
+                "isLive" => true
+            ];
+            $abstractSummary = $rt;
+            return true;
+        }
+        return false;
+    }
+
     public static function fetchDuckDuckGoInstantAnswer(string $claim): array {
         $keywords = self::extractSearchKeywords($claim);
         if ($keywords === '') {
             return ["sources" => [], "abstract" => ""];
         }
+
+        $cacheDir = dirname(__DIR__) . "/storage/cache";
+        if (!is_dir($cacheDir)) @mkdir($cacheDir, 0777, true);
+        $ddgCacheFile = $cacheDir . "/ddg_" . md5(mb_strtolower($keywords)) . ".json";
+        if (file_exists($ddgCacheFile) && (time() - filemtime($ddgCacheFile) < 300)) {
+            $cachedDdg = @json_decode((string)@file_get_contents($ddgCacheFile), true);
+            if (is_array($cachedDdg) && isset($cachedDdg["sources"], $cachedDdg["abstract"])) {
+                return $cachedDdg;
+            }
+        }
+
         $tokens = self::tokenizeForJaccard($keywords);
         $queries = array_values(array_unique(array_filter([$keywords, $tokens[0] ?? ''])));
         $sources = [];
@@ -790,8 +977,9 @@ class LiveNewsFetcher {
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_TIMEOUT => 4,
+                CURLOPT_TIMEOUT => 3,
                 CURLOPT_CONNECTTIMEOUT => 2,
+                CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
                 CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
                 CURLOPT_SSL_VERIFYPEER => false,
                 CURLOPT_SSL_VERIFYHOST => false
@@ -800,37 +988,14 @@ class LiveNewsFetcher {
             $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             @curl_close($ch);
             if ($code >= 200 && $code < 400 && $raw) {
-                $d = @json_decode($raw, true);
-                $abs = trim((string)($d["AbstractText"] ?? $d["Answer"] ?? ""));
-                $heading = trim((string)($d["Heading"] ?? $q));
-                $absUrl = trim((string)($d["AbstractURL"] ?? "https://duckduckgo.com/?q=" . urlencode($q)));
-                if ($abs !== "") {
-                    $abstractSummary = $abs;
-                    $sources[] = [
-                        "title" => "Knowledge Reference: " . $heading,
-                        "snippet" => mb_substr($abs, 0, 260),
-                        "url" => $absUrl,
-                        "publisher" => "FactScan Knowledge Index",
-                        "isLive" => true
-                    ];
-                    break;
-                }
-                if (!empty($d["RelatedTopics"][0]["Text"])) {
-                    $rt = trim((string)$d["RelatedTopics"][0]["Text"]);
-                    $rtUrl = trim((string)($d["RelatedTopics"][0]["FirstURL"] ?? $absUrl));
-                    $sources[] = [
-                        "title" => "Knowledge Reference: " . $heading,
-                        "snippet" => mb_substr($rt, 0, 240),
-                        "url" => $rtUrl,
-                        "publisher" => "FactScan Knowledge Index",
-                        "isLive" => true
-                    ];
-                    $abstractSummary = $rt;
+                if (self::extractDuckDuckGoFromJson($raw, $q, $sources, $abstractSummary)) {
                     break;
                 }
             }
         }
 
-        return ["sources" => $sources, "abstract" => $abstractSummary];
+        $result = ["sources" => $sources, "abstract" => $abstractSummary];
+        @file_put_contents($ddgCacheFile, json_encode($result, JSON_UNESCAPED_UNICODE));
+        return $result;
     }
 }

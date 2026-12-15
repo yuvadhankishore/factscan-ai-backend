@@ -33,7 +33,7 @@ require_once __DIR__ . "/../config/db.php";
 require_once __DIR__ . "/../config/gemini.php";
 require_once __DIR__ . "/../config/ai_bridge.php";
 require_once __DIR__ . "/../config/url_helper.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 $rawInput = file_get_contents("php://input");
 $input = json_decode($rawInput, true) ?: [];
@@ -59,13 +59,11 @@ if (!is_array($context)) {
 }
 $articleMeta = null;
 
-// 1. Resolve User and Gemini API Key
-$userId = null;
-if (isset($_SERVER["HTTP_X_USER_ID"]) && is_numeric($_SERVER["HTTP_X_USER_ID"])) {
-    $userId = (int)$_SERVER["HTTP_X_USER_ID"];
-} elseif (!empty($input["user_id"]) && is_numeric($input["user_id"])) {
-    $userId = (int)$input["user_id"];
-}
+require_once __DIR__ . "/../config/history_persistence.php";
+
+// 1. Resolve User and Gemini API Key (Session, Header, Query, or JSON body)
+$resolvedUid = factscanResolveAuthenticatedUserId(is_array($input) ? $input : null);
+$userId = $resolvedUid > 0 ? $resolvedUid : null;
 
 $apiKey = null;
 if (isset($_SERVER["HTTP_X_GEMINI_API_KEY"]) && trim($_SERVER["HTTP_X_GEMINI_API_KEY"]) !== "") {
@@ -244,53 +242,7 @@ if (!empty($activeKey)) {
     }
 }
 
-if (empty($geminiReply) && function_exists("curl_init")) {
-    $ollamaUrl = "http://127.0.0.1:11434/api/chat";
-    $ollamaModel = "llama3.2:3b";
-    $envFile = __DIR__ . "/../.env";
-    if (file_exists($envFile)) {
-        foreach (@file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $el) {
-            $el = trim($el);
-            if ($el === "" || strpos($el, "#") === 0) continue;
-            if (preg_match('/^OLLAMA_URL\s*=\s*(.+)$/i', $el, $m)) {
-                $genUrl = trim($m[1], " \t\n\r\0\x0B\"'");
-                $ollamaUrl = preg_replace('/\/api\/generate$/i', '/api/chat', $genUrl);
-            }
-            if (preg_match('/^OLLAMA_MODEL\s*=\s*(.+)$/i', $el, $m)) {
-                $ollamaModel = trim($m[1], " \t\n\r\0\x0B\"'");
-            }
-        }
-    }
-
-    $ollamaMessages = array_merge(
-        [["role" => "system", "content" => $systemInstruction]],
-        $messagesPayload
-    );
-    $ch = curl_init($ollamaUrl);
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CONNECTTIMEOUT => 3,
-        CURLOPT_TIMEOUT => 45,
-        CURLOPT_HTTPHEADER => ["Content-Type: application/json"],
-        CURLOPT_POSTFIELDS => json_encode([
-            "model" => $ollamaModel,
-            "messages" => $ollamaMessages,
-            "stream" => false,
-            "options" => ["temperature" => 0.2]
-        ])
-    ]);
-    $oResp = @curl_exec($ch);
-    $oHttp = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    @curl_close($ch);
-    if ($oHttp === 200 && $oResp) {
-        $oJson = @json_decode($oResp, true);
-        if (!empty($oJson["message"]["content"])) {
-            $geminiReply = trim((string)$oJson["message"]["content"]);
-            $chatEngineUsed = "ollama_" . $ollamaModel;
-        }
-    }
-}
+ 
 
 // 6. Fallback CoPilot Generative Generator (if Gemini API key is unset or network offline)
 if (empty($geminiReply)) {
@@ -328,9 +280,65 @@ require_once __DIR__ . "/../config/output_sanitizer.php";
 $safeReply = FactScanSanitizer::sanitizeText($geminiReply);
 $safeSignals = FactScanSanitizer::sanitizeStringList($claimEval["warningSignals"] ?? []);
 
+$savedVerificationId = null;
+if ($userId && $conn && $isLikelyClaim && $claimEval) {
+    $dbType = !empty($parsedArticle) ? "URL" : (!empty($contextSnippet) ? "DOCUMENT_UPLOAD" : "TEXT_CLAIM");
+    $claimInputText = !empty($parsedArticle["url"])
+        ? (string)$parsedArticle["url"]
+        : (string)$userMessage;
+    $headlineText = !empty($parsedArticle["title"])
+        ? (string)$parsedArticle["title"]
+        : mb_substr(preg_replace('/\s+/', ' ', trim((string)$userMessage)) ?: 'Co-Pilot Fact Check', 0, 140, 'UTF-8');
+    $publisherName = (string)($claimEval["publisher"] ?? ($parsedArticle["source"] ?? "FactScan AI Co-Pilot"));
+    $summaryText = trim((string)($claimEval["summary"] ?? ""));
+    if ($summaryText === "" && $safeReply !== "") {
+        $summaryText = mb_substr(trim(strip_tags($safeReply)), 0, 1000, "UTF-8");
+    }
+    $whyResult = FactScanSanitizer::sanitizeText((string)($claimEval["whyThisResult"] ?? $summaryText));
+    $reasoningList = FactScanSanitizer::sanitizeStringList($claimEval["reasoningSteps"] ?? $safeSignals);
+
+    $normSources = [];
+    if (!empty($claimEval["verifiedSources"]) && is_array($claimEval["verifiedSources"])) {
+        foreach (array_slice($claimEval["verifiedSources"], 0, 6) as $src) {
+            if (is_string($src)) {
+                $normSources[] = $src;
+            } elseif (is_array($src)) {
+                $t = trim((string)($src["title"] ?? $src["publisher"] ?? ""));
+                $u = trim((string)($src["url"] ?? ""));
+                if ($t !== "" && $u !== "") {
+                    $normSources[] = "$t ($u)";
+                } elseif ($u !== "") {
+                    $normSources[] = $u;
+                } elseif ($t !== "") {
+                    $normSources[] = $t;
+                }
+            }
+        }
+    }
+
+    $savedVerificationId = factscanPersistVerificationHistory($conn, (int)$userId, [
+        "input_type" => $dbType,
+        "claim_input" => $claimInputText,
+        "headline" => $headlineText,
+        "publisher" => $publisherName,
+        "is_real" => !empty($claimEval["isReal"]) ? 1 : 0,
+        "confidence" => (int)($claimEval["confidence"] ?? 85),
+        "summary" => $summaryText,
+        "warning_signals" => $safeSignals,
+        "verified_sources" => $normSources,
+        "raw_gemini_response" => [
+            "whyThisResult" => $whyResult,
+            "verdictJustification" => $summaryText,
+            "reasoningSteps" => $reasoningList,
+            "engine" => "FactScan AI Co-Pilot",
+        ],
+    ], dirname(__DIR__));
+}
+
 $response = [
     "success" => true,
     "reply" => $safeReply,
+    "verificationId" => $savedVerificationId,
     "isReal" => $claimEval["isReal"] ?? null,
     "confidence" => $claimEval["confidence"] ?? null,
     "warningSignals" => $safeSignals,

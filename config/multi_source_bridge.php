@@ -51,8 +51,8 @@ class MultiSourceBridge {
         }
 
         // 2. Python CLI Direct Invocation Fallback
-        $pyExe = dirname(__DIR__) . "/ml/venv/Scripts/python.exe";
-        $pyScript = dirname(__DIR__) . "/ml/predict.py";
+        $pyExe = dirname(__DIR__) . "/python file/venv/Scripts/python.exe";
+        $pyScript = dirname(__DIR__) . "/python file/predict.py";
 
         if (file_exists($pyExe) && file_exists($pyScript)) {
             $cmd = escapeshellarg($pyExe) . " " . escapeshellarg($pyScript);

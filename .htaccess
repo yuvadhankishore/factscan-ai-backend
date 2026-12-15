@@ -4,7 +4,7 @@ Options -Indexes
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(\.env|\.git|config/|storage/|ml/|cron/|sql/|tests/|venv/|\.venv/) - [F,L,NC]
+    RewriteRule ^(\.env|\.git|config/|storage/|ml/|python\s+file/|cron/|sql/|tests/|venv/|\.venv/) - [F,L,NC]
 </IfModule>
 
 <FilesMatch "(^\.env|^\.git|\.log$|\.txt$|\.sql$|\.csv$|\.tsv$|\.joblib$|\.onnx$|\.py$|\.md$|\.example$)">

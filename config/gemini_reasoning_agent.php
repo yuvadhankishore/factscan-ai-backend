@@ -7,7 +7,7 @@
 
 require_once __DIR__ . "/gemini.php";
 require_once __DIR__ . "/multi_source_bridge.php";
-require_once __DIR__ . "/../ml/factcheck_engine.php";
+require_once __DIR__ . "/../python file/factcheck_engine.php";
 
 class GeminiReasoningAgent {
 
@@ -24,6 +24,9 @@ class GeminiReasoningAgent {
     ): array {
         $activeKey = GeminiConfig::getApiKey($apiKey);
         $format = strtoupper(trim($format));
+        if ($format === "DOCUMENT") {
+            $format = "DOCUMENT_UPLOAD";
+        }
 
         // Format-specific query resolution
         $normalizedPayload = self::ingestFormatContent($content, $format, $base64Media, $mimeType, $parsedArticle);
@@ -32,8 +35,16 @@ class GeminiReasoningAgent {
         $mimeType = $normalizedPayload["mimeType"];
         $claimQuery = ($format === "URL" && $parsedArticle) ? ($parsedArticle["title"] ?? $content) : $content;
 
-        // Step 1: Query live multi-source evidence and consensus
-        $crossSourceData = MultiSourceBridge::crossReferenceClaim($claimQuery);
+        // Step 1: Query live multi-source evidence and consensus cleanly (skip placeholder tokens & huge doc walls)
+        $isPlaceholderOnly = (bool)preg_match('/^(?:User Question \/ Context:[^\n]*\n+)?\[(?:PDF|Image|Photo|Uploaded|Audio|Voice)[^\]]*\]\s*$/i', trim($claimQuery));
+        if ($isPlaceholderOnly) {
+            $crossSourceData = ["crossSourceArticles" => [], "consensus" => [], "atomicClaims" => [], "quotationAudit" => [], "temporalAudit" => []];
+        } else {
+            $searchThesis = (mb_strlen($claimQuery, 'UTF-8') > 240)
+                ? self::extractClaimThesis($claimQuery, $format, $parsedArticle)
+                : $claimQuery;
+            $crossSourceData = MultiSourceBridge::crossReferenceClaim($searchThesis);
+        }
 
         // Step 2: Build rigorous Gemini prompt
         $prompt = self::buildGeminiPrompt($content, $format, $parsedArticle, $crossSourceData);
@@ -81,11 +92,13 @@ class GeminiReasoningAgent {
                 break;
 
             case "DOCUMENT_UPLOAD":
-                // If content looks like a base64 encoded document
+                // If content looks like a base64 encoded document or binary PDF payload is already attached
                 if (preg_match('/^data:application\/pdf;base64,(.+)$/', $content, $m)) {
                     $finalBase64 = $m[1];
                     $finalMime = "application/pdf";
                     $processedText = "[PDF Document Uploaded for Gemini Multimodal Analysis]";
+                } elseif (!empty($base64Media) && empty($finalMime)) {
+                    $finalMime = "application/pdf";
                 }
                 break;
 
@@ -352,7 +365,8 @@ PROMPT;
             ],
             "engine" => $engineName,
             "geminiReasoningEngine" => $engineName,
-            "formatType" => $format
+            "formatType" => $format,
+            "isMultimodalVerified" => true
         ];
     }
 
