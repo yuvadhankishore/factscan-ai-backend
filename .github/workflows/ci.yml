@@ -1,0 +1,45 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [ main, master, henna ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: PHP & Python Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql, curl, mbstring, zip
+          tools: composer:v2
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Lint all PHP files (php -l)
+        run: |
+          find . -type f -name '*.php' \
+            -not -path './vendor/*' \
+            -not -path './testing/*' \
+            -not -path './venv/*' \
+            -not -path './.venv/*' \
+            -print0 | xargs -0 -r -n1 php -l
+
+      - name: Compile-check all Python files (py_compile)
+        run: |
+          find . -type f -name '*.py' \
+            -not -path './venv/*' \
+            -not -path './.venv/*' \
+            -not -path './testing/*' \
+            -print0 | xargs -0 -r -n1 python -m py_compile
