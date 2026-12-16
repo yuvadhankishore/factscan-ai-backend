@@ -1,13 +1,17 @@
 <?php
-$host = "localhost";
-$dbname = "factscanai";
-$username = "root";
-$password = "";
+$host = getenv('FACTSCAN_DB_HOST') ?: "localhost";
+$port = getenv('FACTSCAN_DB_PORT') ?: "3306";
+$dbname = getenv('FACTSCAN_DB_NAME') ?: "factscanai";
+$username = getenv('FACTSCAN_DB_USER') ?: "root";
+$password = getenv('FACTSCAN_DB_PASS');
+if ($password === false) {
+    $password = "";
+}
 
 $conn = null;
 try {
     $conn = new PDO(
-        "mysql:host=$host;dbname=$dbname;charset=utf8mb4",
+        "mysql:host=$host;port=$port;dbname=$dbname;charset=utf8mb4",
         $username,
         $password
     );
