@@ -9,3 +9,4 @@ __pycache__/
 debug_log.txt
 storage/cache/*
 !storage/cache/.gitkeep
+testing/
