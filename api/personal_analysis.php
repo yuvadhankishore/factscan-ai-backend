@@ -48,7 +48,9 @@ if (!in_array($period, ["week", "month"])) {
 $cacheDir = dirname(__DIR__) . "/storage/cache";
 if (!is_dir($cacheDir)) @mkdir($cacheDir, 0777, true);
 $paCacheFile = $cacheDir . "/personal_analysis_{$userId}_{$period}.json";
-if (empty($_GET["refresh"]) && file_exists($paCacheFile) && (time() - filemtime($paCacheFile) < 300)) {
+// Always compute fresh live DB stats when refresh is requested or when cross-platform live telemetry is queried
+$useCache = !empty($_GET["use_cache"]) && empty($_GET["refresh"]);
+if ($useCache && file_exists($paCacheFile) && (time() - filemtime($paCacheFile) < 30)) {
     $cachedJson = @file_get_contents($paCacheFile);
     if (!empty($cachedJson)) {
         http_response_code(200);

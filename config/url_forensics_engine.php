@@ -102,12 +102,18 @@ class UrlForensicsEngine {
             $publisherStatus = "NEW_DOMAIN_HIGH_RISK";
         }
 
-        // Layer 4: Headline vs Body Clickbait Consistency
-        $clickbait = self::evaluateHeadlineBodyConsistency(
-            $cleanHeadline ?: $slugQuery,
-            $scrape["bodyText"],
-            $scrape["scrape_status"]
-        );
+        // Layer 4: Headline vs Body Clickbait Consistency (skip for publisher homepages / section portals)
+        $urlPath = trim((string)(parse_url($url, PHP_URL_PATH) ?: ''), '/');
+        $isPortalHomepage = ($urlPath === '' || (strpos($urlPath, '/') === false && strlen($urlPath) < 16));
+        if ($isPortalHomepage && in_array($publisherStatus, ["TRUSTED_WIRE", "GOVERNMENT_OFFICIAL", "USER_TRUSTED"], true)) {
+            $clickbait = ["clickbait_risk" => "LOW", "overlap" => 1.0];
+        } else {
+            $clickbait = self::evaluateHeadlineBodyConsistency(
+                $cleanHeadline ?: $slugQuery,
+                $scrape["bodyText"],
+                $scrape["scrape_status"]
+            );
+        }
 
         $forensicsReasons = [];
         if ($domainAudit["is_trusted"]) {

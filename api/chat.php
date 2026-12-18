@@ -7,6 +7,7 @@
 
 ini_set('display_errors', '0');
 error_reporting(0);
+@set_time_limit(75);
 if (ob_get_level() === 0) {
     ob_start();
 }
@@ -188,20 +189,23 @@ if (!empty($parsedArticle) && $parsedArticle["success"]) {
         . "Answer the user's questions about this document or text, fact-check its assertions, and provide clear explanations.";
 }
 
-if ($isLikelyClaim && $claimEval) {
+if ($isLikelyClaim) {
     $systemInstruction .= "\n\n[Temporal Anchor]: Today is " . date("Y-m-d") . " (" . date("l, F j, Y") . ").";
 
     require_once __DIR__ . "/../config/live_news_fetcher.php";
-    $liveDispatches = LiveNewsFetcher::fetchMultiEditionRss($userMessage, 5);
-    $wikiCtx = LiveNewsFetcher::fetchWikipediaContext($userMessage);
+    $chatHybrid = LiveNewsFetcher::retrieveHybridEvidence($userMessage, $conn ?? null, 6);
+    $liveDispatches = $chatHybrid["topArticles"] ?? [];
+    $wikiCtx = $chatHybrid["wikiContext"] ?? [];
     if (!empty($liveDispatches)) {
-        $systemInstruction .= "\n\n[PRIMARY EVIDENCE — Live News Wire Dispatches (en-IN + Global)]:\n";
+        $systemInstruction .= "\n\n[PRIMARY EVIDENCE — Live 2026 News Wire Dispatches (en-IN + Global)]:\n";
         foreach ($liveDispatches as $ld) {
-            $systemInstruction .= "- [" . $ld["publisher"] . "] " . $ld["title"] . " (" . $ld["publishedAt"] . ")\n";
+            $systemInstruction .= "- [" . ($ld["publisher"] ?? "Wire") . "] " . ($ld["title"] ?? "") . " (" . ($ld["publishedAt"] ?? "") . ")\n";
         }
-        $systemInstruction .= "Always trust these live accredited wire dispatches (BBC, Al Jazeera, Reuters, AP, ESPN) over generic priors when answering current events.\n";
+        $systemInstruction .= "Always trust these live 2026 accredited wire dispatches over pre-2026 priors when answering current events.\n";
     }
-    if (!empty($wikiCtx["sources"])) {
+    if (!empty($wikiCtx["extract"])) {
+        $systemInstruction .= "\n\n[Encyclopedia Extract]:\n" . mb_substr((string)$wikiCtx["extract"], 0, 420) . "\n";
+    } elseif (!empty($wikiCtx["sources"])) {
         $systemInstruction .= "\n\n[Wikipedia Reference Facts]:\n";
         foreach ($wikiCtx["sources"] as $ws) {
             $systemInstruction .= "- " . $ws["title"] . ": " . ($ws["snippet"] ?? "") . "\n";
@@ -230,7 +234,7 @@ $messagesPayload[] = [
     "content" => $userMessage
 ];
 
-// 5. Primary: Invoke Gemini Conversational Engine (~1.5s), Fallback: Local Ollama (llama3.2:3b)
+// 5. Primary: Invoke Gemini Conversational Engine (~1.5s), Fallback: Local Ollama (llama3.2:3b) + Live RAG
 $geminiReply = null;
 $chatEngineUsed = "factscan_ai_copilot";
 
@@ -239,6 +243,60 @@ if (!empty($activeKey)) {
     $geminiReply = GeminiConfig::chat($messagesPayload, $systemInstruction, $activeKey);
     if (!empty($geminiReply)) {
         $chatEngineUsed = "factscan_neural_copilot";
+    }
+}
+
+if (empty($geminiReply)) {
+    require_once __DIR__ . "/../config/local_llm_agent.php";
+    // Build compact system prompt for fast CPU local SLM inference while retaining live RAG facts
+    $slmInstruction = "You are FactScan AI Assistant (Date: " . date("Y-m-d") . "). Reply concisely in clean Markdown bullets. NEVER mention third-party model or API names.";
+    if (!empty($parsedArticle) && $parsedArticle["success"]) {
+        $slmInstruction .= "\nArticle: {$parsedArticle['title']} ({$parsedArticle['publisher']})\n" . mb_substr((string)$parsedArticle['bodyText'], 0, 1200);
+    } elseif (!empty($contextSnippet)) {
+        $slmInstruction .= "\nDocument: " . mb_substr($contextSnippet, 0, 1200);
+    }
+    if (!empty($liveDispatches)) {
+        $slmInstruction .= "\nLive 2026 Wires (trust over old memory):";
+        foreach (array_slice($liveDispatches, 0, 4) as $ld) {
+            $slmInstruction .= "\n- [" . ($ld["publisher"] ?? "Wire") . "] " . mb_substr((string)($ld["title"] ?? ""), 0, 110);
+        }
+    }
+    if (!empty($wikiCtx["extract"])) {
+        $slmInstruction .= "\nWiki: " . mb_substr((string)$wikiCtx["extract"], 0, 240);
+    }
+    $localReply = LocalLlmAgent::chatWithLocalSlm($messagesPayload, $slmInstruction);
+    if (!empty($localReply)) {
+        $geminiReply = $localReply;
+        $chatEngineUsed = "factscan_local_slm_copilot";
+    }
+
+    // Align structured badge/summary with live RAG evidence without double-invoking SLM
+    if ($isLikelyClaim && isset($chatHybrid)) {
+        $ragEval = LocalLlmAgent::analyzeClaimWithRag(
+            $userMessage,
+            !empty($parsedArticle) ? "URL" : "TEXT_CLAIM",
+            $userMessage,
+            $conn ?? null,
+            null,
+            $chatHybrid,
+            "",
+            "",
+            null,
+            empty($localReply)
+        );
+        $replyIsRefuting = (bool)preg_match('/\b(has not reached|did not|not entered|false|fake|hoax|unfounded|incorrect|contradicts|misleading|no evidence)\b/i', (string)$localReply);
+        $ragIsReal = !empty($ragEval["isReal"]);
+        if ($localReply && $replyIsRefuting) {
+            $ragIsReal = false;
+        }
+        $claimEval = [
+            "isReal" => $ragIsReal,
+            "confidence" => (int)($ragEval["confidenceScore"] ?? 85),
+            "summary" => (string)($ragEval["summary"] ?? ""),
+            "warningSignals" => is_array($ragEval["warningSignals"] ?? null) ? $ragEval["warningSignals"] : [],
+            "verifiedSources" => is_array($ragEval["sources"] ?? null) ? $ragEval["sources"] : [],
+            "reasoningSteps" => is_array($ragEval["reasoning"] ?? null) ? $ragEval["reasoning"] : []
+        ];
     }
 }
 

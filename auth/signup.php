@@ -105,6 +105,13 @@ try {
 
     $userId = (int)$conn->lastInsertId();
 
+    // Ensure brand-new account starts with zero leftover orphaned records/caches for this ID
+    $conn->prepare("DELETE FROM saved_verifications WHERE user_id = :uid")->execute([":uid" => $userId]);
+    $conn->prepare("DELETE FROM verification_history WHERE user_id = :uid")->execute([":uid" => $userId]);
+    $paCacheDir = dirname(__DIR__) . "/storage/cache";
+    @unlink($paCacheDir . "/personal_analysis_{$userId}_week.json");
+    @unlink($paCacheDir . "/personal_analysis_{$userId}_month.json");
+
     $stmtProfile = $conn->prepare(
         "INSERT INTO user_profiles (user_id, full_name, email, language, accent_color)
          VALUES (:user_id, :full_name, :email, :language, :accent_color)

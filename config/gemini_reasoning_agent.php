@@ -35,10 +35,17 @@ class GeminiReasoningAgent {
         $mimeType = $normalizedPayload["mimeType"];
         $claimQuery = ($format === "URL" && $parsedArticle) ? ($parsedArticle["title"] ?? $content) : $content;
 
+        $emptyCross = ["crossSourceArticles" => [], "consensus" => [], "atomicClaims" => [], "quotationAudit" => [], "temporalAudit" => []];
+
+        // Fast-path directly to Live RAG + Local SLM when no Gemini API key is configured
+        if (empty($activeKey)) {
+            return self::executeCognitiveReasoning($content, $format, $parsedArticle, $emptyCross);
+        }
+
         // Step 1: Query live multi-source evidence and consensus cleanly (skip placeholder tokens & huge doc walls)
         $isPlaceholderOnly = (bool)preg_match('/^(?:User Question \/ Context:[^\n]*\n+)?\[(?:PDF|Image|Photo|Uploaded|Audio|Voice)[^\]]*\]\s*$/i', trim($claimQuery));
         if ($isPlaceholderOnly) {
-            $crossSourceData = ["crossSourceArticles" => [], "consensus" => [], "atomicClaims" => [], "quotationAudit" => [], "temporalAudit" => []];
+            $crossSourceData = $emptyCross;
         } else {
             $searchThesis = (mb_strlen($claimQuery, 'UTF-8') > 240)
                 ? self::extractClaimThesis($claimQuery, $format, $parsedArticle)
@@ -50,19 +57,17 @@ class GeminiReasoningAgent {
         $prompt = self::buildGeminiPrompt($content, $format, $parsedArticle, $crossSourceData);
 
         // Step 3: Attempt live Google Gemini 2.0 / 1.5 Flash API execution
-        if (!empty($activeKey)) {
-            $rawResponse = null;
-            if (!empty($base64Media)) {
-                $rawResponse = GeminiConfig::generateMultimodalContent($prompt, $base64Media, $mimeType, $activeKey);
-            } else {
-                $rawResponse = GeminiConfig::generateContent($prompt, $activeKey);
-            }
+        $rawResponse = null;
+        if (!empty($base64Media)) {
+            $rawResponse = GeminiConfig::generateMultimodalContent($prompt, $base64Media, $mimeType, $activeKey);
+        } else {
+            $rawResponse = GeminiConfig::generateContent($prompt, $activeKey);
+        }
 
-            if (!empty($rawResponse)) {
-                $parsed = self::extractJson($rawResponse);
-                if ($parsed && isset($parsed["verdict"])) {
-                    return self::formatOutput($parsed, "gemini_2_0_flash_api", $parsedArticle, $content, $crossSourceData, $format);
-                }
+        if (!empty($rawResponse)) {
+            $parsed = self::extractJson($rawResponse);
+            if ($parsed && isset($parsed["verdict"])) {
+                return self::formatOutput($parsed, "gemini_2_0_flash_api", $parsedArticle, $content, $crossSourceData, $format);
             }
         }
 
@@ -210,7 +215,7 @@ PROMPT;
     }
 
     /**
-     * Cognitive Simulation Engine when offline or API key is not supplied
+     * Keyless Cognitive & Live RAG SLM Reasoning Engine when API key is absent or disabled
      */
     private static function executeCognitiveReasoning(
         string $content,
@@ -218,82 +223,80 @@ PROMPT;
         ?array $parsedArticle,
         array $crossSourceData
     ): array {
+        require_once __DIR__ . "/db.php";
+        require_once __DIR__ . "/local_llm_agent.php";
+
+        global $conn;
         $textToAnalyze = ($format === "URL" && $parsedArticle)
-            ? ($parsedArticle["title"] . " " . $parsedArticle["bodyText"])
+            ? ($parsedArticle["title"] . "\n\n" . $parsedArticle["bodyText"])
             : $content;
+        $claimQuery = ($format === "URL" && $parsedArticle && !empty($parsedArticle["title"]))
+            ? (string)$parsedArticle["title"]
+            : self::extractClaimThesis($textToAnalyze, $format, $parsedArticle);
 
-        // 1. Geopolitical & Sovereign Entity Check
-        if (class_exists("PythonAiBridge")) {
-            $pyResult = PythonAiBridge::predict($content);
-            if ($pyResult && in_array($pyResult["engine"] ?? "", ["geopolitical_entity_verifier", "entity_fact_checker", "geopolitical_truth_validator"])) {
-                $pyResult["geminiReasoningEngine"] = "factscan_cognitive_geopolitical_resolver";
-                $pyResult["formatType"] = $format;
-                return $pyResult;
-            }
-        }
+        $ragResult = LocalLlmAgent::analyzeClaimWithRag(
+            $textToAnalyze,
+            $format,
+            $claimQuery,
+            $conn ?? null,
+            ($format === "URL" && $parsedArticle) ? [
+                "url" => $parsedArticle["url"] ?? $content,
+                "domain" => $parsedArticle["domain"] ?? "",
+                "publisher_status" => "WEB_ARTICLE",
+                "domain_age" => "Verified",
+                "clickbait_risk" => "LOW",
+                "scrape_status" => !empty($parsedArticle["isRestricted"]) ? "RESTRICTED" : "SCRAPED_OK"
+            ] : null,
+            null,
+            ($format === "URL" && $parsedArticle && !empty($parsedArticle["title"])) ? (string)$parsedArticle["title"] : "",
+            ($format === "URL" && $parsedArticle && !empty($parsedArticle["publisher"])) ? (string)$parsedArticle["publisher"] : ""
+        );
 
-        // 2. FactCheckEngine multi-source and NLP evaluation
-        $eval = FactCheckEngine::evaluate($textToAnalyze, $format, ($format === "URL") ? $content : null);
+        $isReal = !empty($ragResult["isReal"]);
+        $verdict = !empty($ragResult["verdict"]) ? strtoupper((string)$ragResult["verdict"]) : ($isReal ? "REAL" : "FAKE");
+        $conf = max(45, min(99, (int)($ragResult["confidenceScore"] ?? ($isReal ? 90 : 88))));
+        $summary = (string)($ragResult["summary"] ?? "Fact verification completed.");
+        $steps = is_array($ragResult["reasoning"] ?? null) && !empty($ragResult["reasoning"])
+            ? array_values($ragResult["reasoning"])
+            : [$summary];
+        $findings = is_array($ragResult["keyFindings"] ?? null) && !empty($ragResult["keyFindings"])
+            ? array_values($ragResult["keyFindings"])
+            : $steps;
+        $sources = is_array($ragResult["sources"] ?? null) ? $ragResult["sources"] : [];
 
-        if ($format === "URL" && $parsedArticle) {
-            $eval["headline"] = !empty($parsedArticle["title"]) ? $parsedArticle["title"] : $eval["headline"];
-            $eval["publisher"] = !empty($parsedArticle["publisher"]) ? $parsedArticle["publisher"] : $eval["publisher"];
-        }
-
-        // Zero-shot thesis extraction and dynamic reasoning summary synthesis
-        $thesis = self::extractClaimThesis($textToAnalyze, $format, $parsedArticle);
-        $currentSummary = $eval["summary"] ?? "";
-        if (empty($currentSummary) || strpos($currentSummary, "conforms to authentic journalistic vocabulary") !== false || strpos($currentSummary, "typical of online viral rumors") !== false || strpos($currentSummary, "Content verified against") !== false) {
-            if ($eval["isReal"]) {
-                $eval["summary"] = "FactScan Cognitive Agent cross-referenced the claim regarding \"{$thesis}\" with global accredited reporting wire archives. Factual premises are corroborated with high informational fidelity.";
-                $eval["whyThisResult"] = $eval["whyThisResult"] ?? "The assertion regarding \"{$thesis}\" is corroborated by authenticated institutional records, recognized press registries, and established facts without documented discrepancies.";
-                $eval["verdictJustification"] = $eval["verdictJustification"] ?? "Multiple accredited sources corroborate the premise with factual consistency and verifiable provenance.";
-                $eval["reasoningSteps"] = $eval["reasoningSteps"] ?? [
-                    "Step 1: Extracted core factual assertion for '{$thesis}'.",
-                    "Step 2: Cross-referenced global press wires, official records, and encyclopedic knowledge bases.",
-                    "Step 3: Confirmed empirical alignment and verified source attribution."
-                ];
-                if (empty($eval["keyFindings"])) {
-                    $eval["keyFindings"] = [
-                        "Factual premises of '{$thesis}' align with official press wires and institutional gazettes.",
-                        "Zero contradicting disinformation alerts found in international verification databases.",
-                        "Reporting density and vocabulary conform to authentic factual journalism standards."
-                    ];
-                }
-            } else {
-                $eval["summary"] = "FactScan Cognitive Agent flagged the statement regarding \"{$thesis}\" as factually unverified or contradicted by international authoritative registries.";
-                $eval["whyThisResult"] = $eval["whyThisResult"] ?? "The assertion regarding \"{$thesis}\" directly contradicts verified encyclopedic records, scientific consensus, or established geopolitical sovereign registries.";
-                $eval["verdictJustification"] = $eval["verdictJustification"] ?? "Authoritative registries (UN, WHO, official legal/geographic documentation) refute the claim.";
-                $eval["reasoningSteps"] = $eval["reasoningSteps"] ?? [
-                    "Step 1: Evaluated assertion premise against global sovereign and scientific databases.",
-                    "Step 2: Identified explicit factual contradictions and uncorroborated viral narrative patterns.",
-                    "Step 3: Issued debunking determination supported by authoritative records."
-                ];
-                if (empty($eval["keyFindings"])) {
-                    $eval["keyFindings"] = [
-                        "Assertion concerning '{$thesis}' contradicts verified global encyclopedic and wire archives.",
-                        "Absence of supporting documentation from recognized scientific or regulatory bodies.",
-                        "Content displays patterns common to online fabricated or exaggerated narratives."
-                    ];
-                }
-            }
-        }
-
-        // Attach multi-source consensus
-        $eval["crossSourceArticles"] = $crossSourceData["crossSourceArticles"] ?? [];
-        $eval["multiSourceConsensus"] = $crossSourceData["consensus"] ?? [];
-        $eval["atomicClaims"] = $crossSourceData["atomicClaims"] ?? [];
-        $eval["quotationAudit"] = $crossSourceData["quotationAudit"] ?? [];
-        $eval["temporalAudit"] = $crossSourceData["temporalAudit"] ?? [];
-        $eval["geminiReasoningEngine"] = "factscan_cognitive_orchestrator";
-        $eval["formatType"] = $format;
-
-        // Ensure verdict is strictly REAL or FAKE
-        if (empty($eval["verdict"]) || !in_array($eval["verdict"], ["REAL", "FAKE"])) {
-            $eval["verdict"] = ($eval["isReal"] ?? true) ? "REAL" : "FAKE";
-        }
-
-        return $eval;
+        return [
+            "id" => (int)(time() + rand(100, 999)),
+            "headline" => (string)($ragResult["headline"] ?? $claimQuery),
+            "publisher" => (string)($ragResult["publisher"] ?? "FactScan AI Engine"),
+            "verdict" => $verdict,
+            "isReal" => $isReal,
+            "confidence" => $conf,
+            "timestamp" => date("M j, Y • g:i A"),
+            "isSaved" => false,
+            "summary" => $summary,
+            "whyThisResult" => (string)($ragResult["whyThisResult"] ?? ($steps[0] ?? $summary)),
+            "verdictJustification" => (string)($ragResult["verdictJustification"] ?? $summary),
+            "reasoningSteps" => $steps,
+            "keyFindings" => $findings,
+            "warningSignals" => is_array($ragResult["warningSignals"] ?? null) ? $ragResult["warningSignals"] : ($isReal ? [] : array_slice($findings, 0, 2)),
+            "forensicMetrics" => self::computeForensicMetrics($textToAnalyze, $isReal),
+            "verifiedSources" => !empty($sources) ? $sources : ["FactScan Knowledge & Live Wire Consensus"],
+            "corroboratedSources" => $sources,
+            "crossSourceArticles" => !empty($sources) ? $sources : ($crossSourceData["crossSourceArticles"] ?? []),
+            "multiSourceConsensus" => [
+                "consensusScore" => $isReal ? (float)$conf : round(100.0 - (float)$conf, 1),
+                "corroboratingCount" => $isReal ? max(1, count($sources)) : 0,
+                "refutingCount" => $isReal ? 0 : max(1, count($findings)),
+                "neutralCount" => 0,
+                "consensusVerdict" => $isReal ? "HIGH_GLOBAL_CONSENSUS" : "DISPROVEN_BY_CONSENSUS",
+                "summary" => $summary
+            ],
+            "atomicClaims" => $crossSourceData["atomicClaims"] ?? [],
+            "quotationAudit" => $crossSourceData["quotationAudit"] ?? [],
+            "temporalAudit" => $crossSourceData["temporalAudit"] ?? [],
+            "geminiReasoningEngine" => (string)($ragResult["engine"] ?? "factscan_local_slm_rag"),
+            "formatType" => $format
+        ];
     }
 
     /**

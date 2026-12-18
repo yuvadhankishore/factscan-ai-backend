@@ -531,9 +531,11 @@ class LiveNewsFetcher {
 
             $combinedText = $title . " " . $summary;
             $itemTokens = self::tokenizeForJaccard($combinedText);
+            $intersectCount = count(array_intersect($claimTokens, $itemTokens));
             $jaccard = self::jaccardSimilarity($claimTokens, $itemTokens);
-            $coverage = !empty($claimTokens) ? (count(array_intersect($claimTokens, $itemTokens)) / count($claimTokens)) : 0.0;
+            $coverage = !empty($claimTokens) ? ($intersectCount / count($claimTokens)) : 0.0;
             $matchScore = max($jaccard, $coverage * 0.78);
+            $hasStrongTokenOverlap = ($intersectCount >= 2 || count($claimTokens) <= 1 || $coverage >= 0.45);
 
             $titleLower = mb_strtolower($title);
             $pubLower = mb_strtolower($publisher);
@@ -570,13 +572,13 @@ class LiveNewsFetcher {
             }
 
             $role = 'CONTEXT';
-            if ($isFactChecker && $hasDebunkTerm && $matchScore >= 0.14) {
+            if ($isFactChecker && $hasDebunkTerm && $hasStrongTokenOverlap && $matchScore >= 0.16) {
                 $role = 'FACT_CHECK_DEBUNK';
                 $factCheckerDebunkMatches++;
-            } elseif ($tier === 'WORLD_FACT' && $matchScore >= 0.22) {
+            } elseif ($tier === 'WORLD_FACT' && $hasStrongTokenOverlap && $matchScore >= 0.22) {
                 $role = 'WORLD_FACT_MATCH';
                 if ($matchScore > $worldFactBestOverlap) $worldFactBestOverlap = $matchScore;
-            } elseif ($isWireOrMainstream && ($matchScore >= 0.22 || ($tier === 'WIRE' && $matchScore >= 0.16)) && !$hasDebunkTerm) {
+            } elseif ($isWireOrMainstream && $hasStrongTokenOverlap && ($matchScore >= 0.22 || ($tier === 'WIRE' && $matchScore >= 0.16)) && !$hasDebunkTerm) {
                 $role = ($tier === 'WIRE') ? 'ACCREDITED_WIRE' : 'MAINSTREAM_NEWS';
                 $pubNorm = preg_replace('/[^a-z0-9]/', '', $pubLower);
                 if ($pubNorm !== '') {
@@ -584,15 +586,15 @@ class LiveNewsFetcher {
                 }
             }
 
-            if ($matchScore > $bestMatchScore) {
+            if ($hasStrongTokenOverlap && $matchScore > $bestMatchScore) {
                 $bestMatchScore = $matchScore;
             }
 
             $tierPriority = ($role === 'FACT_CHECK_DEBUNK') ? 0.35 : (($tier === 'WIRE' || $tier === 'WORLD_FACT') ? 0.15 : 0.05);
             $rankScore = $matchScore + $tierPriority;
 
-            // Skip completely unrelated articles (zero/negligible token overlap)
-            if ($matchScore < 0.14 && $role === 'CONTEXT') {
+            // Skip unrelated single-word or negligible-overlap articles
+            if ($role === 'CONTEXT' && ($matchScore < 0.18 || (count($claimTokens) >= 3 && $intersectCount < 2))) {
                 continue;
             }
 
@@ -741,15 +743,24 @@ class LiveNewsFetcher {
     public static function extractSearchKeywords(string $text): string {
         $clean = preg_replace('/[^\p{L}\p{N}\s]/u', ' ', $text);
         $clean = trim(preg_replace('/\s+/', ' ', $clean));
-        $words = explode(' ', $clean);
-        if (count($words) <= 7) {
-            return implode(' ', $words);
-        }
+        $words = preg_split('/\s+/', $clean) ?: [];
+        if (empty($words)) return '';
 
-        $stopWords = ['the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'in', 'that', 'this', 'to', 'from', 'with', 'by', 'claim', 'fake', 'real', 'news', 'viral'];
-        $filtered = array_filter($words, function($w) use ($stopWords) {
-            return mb_strlen($w) >= 3 && !in_array(mb_strtolower($w), $stopWords);
-        });
+        $stopWords = [
+            'the', 'is', 'are', 'was', 'were', 'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should',
+            'has', 'have', 'had', 'am', 'be', 'been', 'being', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'in',
+            'of', 'for', 'as', 'that', 'this', 'to', 'from', 'with', 'by', 'what', 'who', 'whom', 'when', 'where',
+            'why', 'how', 'recently', 'today', 'currently', 'true', 'false', 'claim', 'fake', 'real', 'news',
+            'viral', 'check', 'verify', 'about'
+        ];
+        $filtered = array_values(array_filter($words, function($w) use ($stopWords) {
+            $lw = mb_strtolower($w);
+            return (mb_strlen($w) >= 2 || is_numeric($w)) && !in_array($lw, $stopWords, true);
+        }));
+
+        if (empty($filtered)) {
+            return implode(' ', array_slice($words, 0, 7));
+        }
 
         return implode(' ', array_slice($filtered, 0, 7));
     }
@@ -771,11 +782,12 @@ class LiveNewsFetcher {
         $stopWords = [
             'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'in', 'that', 'this',
             'to', 'from', 'with', 'by', 'for', 'of', 'as', 'are', 'was', 'were', 'be', 'been',
-            'has', 'have', 'had', 'it', 'its', 'new', 'says', 'said', 'over', 'after', 'into'
+            'has', 'have', 'had', 'did', 'does', 'can', 'could', 'will', 'would', 'should',
+            'it', 'its', 'new', 'says', 'said', 'over', 'after', 'into', 'about', 'recently'
         ];
         $tokens = [];
         foreach ($words as $w) {
-            if (mb_strlen($w) >= 3 && !in_array($w, $stopWords, true)) {
+            if ((mb_strlen($w) >= 3 || is_numeric($w) || preg_match('/^\d+[a-z]+$/', $w)) && !in_array($w, $stopWords, true)) {
                 $tokens[$w] = true;
             }
         }
@@ -897,6 +909,14 @@ class LiveNewsFetcher {
             ];
         }
 
+        $leadExtract = ($topTitle !== '') ? self::fetchWikipediaLeadExtract($topTitle) : '';
+        if ($leadExtract !== '' && !empty($sources)) {
+            $sources[0]['snippet'] = $leadExtract;
+            if (preg_match('/\b(hoax|pseudoscience|conspiracy theory|misconception|urban legend|debunked|quackery|scientifically unfounded)\b/i', $leadExtract)) {
+                $isMythOrHoax = true;
+            }
+        }
+
         $matched = ($bestOverlap >= 0.18);
         $summary = $isMythOrHoax
             ? "Wikipedia knowledge check flagged related topics as a documented misconception/hoax ({$topTitle})."
@@ -909,8 +929,47 @@ class LiveNewsFetcher {
             "isMythOrHoax" => $isMythOrHoax,
             "overlap" => round($bestOverlap, 3),
             "sources" => array_slice($sources, 0, 3),
-            "summary" => $summary
+            "summary" => $summary,
+            "extract" => $leadExtract
         ];
+    }
+
+    private static function fetchWikipediaLeadExtract(string $pageTitle): string {
+        $cacheDir = dirname(__DIR__) . "/storage/cache";
+        if (!is_dir($cacheDir)) @mkdir($cacheDir, 0777, true);
+        $extCache = $cacheDir . "/wiki_ext_" . md5(mb_strtolower($pageTitle)) . ".txt";
+        if (file_exists($extCache) && (time() - filemtime($extCache) < 600)) {
+            return trim((string)@file_get_contents($extCache));
+        }
+
+        $url = "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&titles=" . urlencode($pageTitle) . "&format=json";
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 3,
+            CURLOPT_CONNECTTIMEOUT => 2,
+            CURLOPT_USERAGENT => "FactScanAI/1.0 (https://localhost)",
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+        ]);
+        $raw = @curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        @curl_close($ch);
+
+        $extract = '';
+        if ($code === 200 && $raw) {
+            $data = @json_decode($raw, true);
+            $pages = $data['query']['pages'] ?? [];
+            foreach ($pages as $p) {
+                if (!empty($p['extract'])) {
+                    $extract = trim(preg_replace('/\s+/', ' ', (string)$p['extract']));
+                    break;
+                }
+            }
+        }
+        @file_put_contents($extCache, $extract);
+        return $extract;
     }
 
     /**
